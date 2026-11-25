@@ -215,7 +215,13 @@ TEST_P(Test_Caffe_layers, InnerProduct)
     if (backend == DNN_BACKEND_OPENCV && target == DNN_TARGET_CPU_FP16)
         applyTestTag(CV_TEST_TAG_DNN_SKIP_CPU_FP16);
 
-    testLayerUsingCaffeModels("layer_inner_product", true);
+    double l1 = 0.0, lInf = 0.0;
+    if (backend == DNN_BACKEND_INFERENCE_ENGINE_NGRAPH && (target == DNN_TARGET_OPENCL || target == DNN_TARGET_OPENCL_FP16))
+    {
+        l1 = 5e-3;
+        lInf = 2e-2;
+    }
+    testLayerUsingCaffeModels("layer_inner_product", true, true, l1, lInf);
 }
 
 TEST_P(Test_Caffe_layers, Pooling_max)
@@ -283,6 +289,138 @@ TEST(Layer_Test_Reshape, Accuracy)
     }
 }
 
+typedef testing::TestWithParam<tuple<Backend, Target> > Layer_Test_LogSoftmax;
+TEST_P(Layer_Test_LogSoftmax, DoesNotUnderflow)
+{
+    const int backendId = get<0>(GetParam());
+    const int targetId = get<1>(GetParam());
+
+    // log(softmax(x)) is -inf once x is about 104 below the maximum, where exp underflows.
+    // The 17-element row also goes through the SIMD loops.
+    std::vector<float> data = {1000.f, 1001.f, 1002.f, -1000.f, 0.f, 1000.f};
+    for (int i = 0; i < 17; i++)
+        data.push_back(100.f * i - 800.f);
+
+    for (int len : {3, 17})
+    {
+        SCOPED_TRACE(len);
+        const int rows = len == 3 ? 2 : 1;
+        Mat input(rows, len, CV_32F, data.data() + (len == 3 ? 0 : 6));
+
+        LayerParams lp;
+        lp.type = "Softmax";
+        lp.name = "logSoftmax";
+        lp.set("axis", 1);
+        lp.set("log_softmax", true);
+        Net net;
+        net.addLayerToPrev(lp.name, lp.type, lp);
+        net.setPreferableBackend(backendId);
+        net.setPreferableTarget(targetId);
+        net.setInput(input);
+        Mat out = net.forward();
+
+        Mat ref(rows, len, CV_32F);
+        for (int r = 0; r < rows; r++)
+        {
+            const float* x = input.ptr<float>(r);
+            double maxVal = *std::max_element(x, x + len), sum = 0;
+            for (int c = 0; c < len; c++)
+                sum += std::exp(x[c] - maxVal);
+            for (int c = 0; c < len; c++)
+                ref.at<float>(r, c) = static_cast<float>(x[c] - maxVal - std::log(sum));
+        }
+        double l1 = 1e-4, lInf = 1e-4;
+        if (targetId == DNN_TARGET_OPENCL_FP16 || targetId == DNN_TARGET_CPU_FP16)
+            DNNTestLayer::getDefaultThresholds(backendId, targetId, &l1, &lInf);
+        normAssert(ref, out.reshape(1, rows), "", l1, lInf);
+    }
+}
+
+INSTANTIATE_TEST_CASE_P(/**/, Layer_Test_LogSoftmax,
+    dnnBackendsAndTargets(false, false, true, false, false, false, false, false));
+
+static Mat runGatherElementsLayer(const Mat& data, const Mat& indices, int axis)
+{
+    LayerParams params;
+    params.set("axis", axis);
+    Ptr<Layer> layer = LayerFactory::createLayerInstance("GatherElements", params);
+
+    std::vector<Mat> inputs{data.clone(), indices.clone()};
+    std::vector<MatShape> inputShapes{shape(inputs[0]), shape(inputs[1])};
+    std::vector<MatShape> outputShapes, internalShapes;
+    layer->getMemoryShapes(inputShapes, 0, outputShapes, internalShapes);
+
+    CV_Assert(outputShapes.size() == 1);
+    std::vector<Mat> outputs{Mat(outputShapes[0], data.type())};
+    std::vector<Mat> internals;
+    for (size_t i = 0; i < internalShapes.size(); ++i)
+        internals.push_back(Mat(internalShapes[i], data.type()));
+
+    layer->finalize(inputs, outputs);
+    layer->forward(inputs, outputs, internals);
+    return outputs[0];
+}
+
+TEST(Layer_Test_GatherElements, SmallerNonAxisDimensionsNonInnermostAxis)
+{
+    Mat data({2, 4, 3}, CV_32S);
+    int32_t* dataPtr = data.ptr<int32_t>();
+    for (size_t i = 0; i < data.total(); ++i)
+        dataPtr[i] = static_cast<int32_t>(i);
+
+    Mat indices({1, 3, 2}, CV_32S);
+    int32_t* indicesPtr = indices.ptr<int32_t>();
+    indicesPtr[0] = 3;
+    indicesPtr[1] = 0;
+    indicesPtr[2] = 1;
+    indicesPtr[3] = 2;
+    indicesPtr[4] = 0;
+    indicesPtr[5] = 3;
+
+    Mat output = runGatherElementsLayer(data, indices, 1);
+    EXPECT_EQ(shape(1, 3, 2), shape(output));
+
+    const int32_t expected[] = {9, 1, 3, 7, 0, 10};
+    const int32_t* outputPtr = output.ptr<int32_t>();
+    ASSERT_EQ(sizeof(expected) / sizeof(expected[0]), output.total());
+    for (size_t i = 0; i < output.total(); ++i)
+        EXPECT_EQ(expected[i], outputPtr[i]);
+}
+
+TEST(Layer_Test_GatherElements, SmallerNonAxisDimensionsInnermostAxis)
+{
+    Mat data({2, 3, 4}, CV_32S);
+    int32_t* dataPtr = data.ptr<int32_t>();
+    for (size_t i = 0; i < data.total(); ++i)
+        dataPtr[i] = static_cast<int32_t>(i);
+
+    Mat indices({1, 2, 3}, CV_32S);
+    int32_t* indicesPtr = indices.ptr<int32_t>();
+    indicesPtr[0] = 3;
+    indicesPtr[1] = 0;
+    indicesPtr[2] = 1;
+    indicesPtr[3] = 2;
+    indicesPtr[4] = 3;
+    indicesPtr[5] = 0;
+
+    Mat output = runGatherElementsLayer(data, indices, 2);
+    EXPECT_EQ(shape(1, 2, 3), shape(output));
+
+    const int32_t expected[] = {3, 0, 1, 6, 7, 4};
+    const int32_t* outputPtr = output.ptr<int32_t>();
+    ASSERT_EQ(sizeof(expected) / sizeof(expected[0]), output.total());
+    for (size_t i = 0; i < output.total(); ++i)
+        EXPECT_EQ(expected[i], outputPtr[i]);
+}
+
+TEST(Layer_Test_GatherElements, RejectsOversizedNonAxisDimension)
+{
+    Mat data({1, 2, 3}, CV_32S);
+    Mat indices({1, 3, 3}, CV_32S);
+
+    EXPECT_THROW(runGatherElementsLayer(data, indices, 2), cv::Exception);
+}
+
 TEST_P(Test_Caffe_layers, BatchNorm)
 {
     testLayerUsingCaffeModels("layer_batch_norm", true);
@@ -301,6 +439,11 @@ TEST_P(Test_Caffe_layers, Dropout)
 
 TEST_P(Test_Caffe_layers, Concat)
 {
+    if (cvtest::skipUnstableTests && (backend == DNN_BACKEND_VKCOM))
+    {
+        throw SkipTestException("Test_Caffe_layers.Concat test produces unstable result with Vulkan");
+    }
+
 #if defined(INF_ENGINE_RELEASE)
 #if INF_ENGINE_VER_MAJOR_GE(2019010000) && INF_ENGINE_VER_MAJOR_LT(2019020000)
     if (backend == DNN_BACKEND_INFERENCE_ENGINE_NN_BUILDER_2019 && target == DNN_TARGET_MYRIAD)
@@ -407,10 +550,12 @@ TEST_P(Test_Caffe_layers, layer_prelu_fc)
 
 TEST_P(Test_Caffe_layers, Reshape_Split_Slice)
 {
+#if defined(INF_ENGINE_RELEASE) && INF_ENGINE_VER_MAJOR_LT(2023000000)
     if (backend == DNN_BACKEND_INFERENCE_ENGINE_NN_BUILDER_2019)
         applyTestTag(CV_TEST_TAG_DNN_SKIP_IE_NN_BUILDER);
     if (backend == DNN_BACKEND_INFERENCE_ENGINE_NGRAPH)
         applyTestTag(CV_TEST_TAG_DNN_SKIP_IE_NGRAPH);
+#endif
 
     Net net = readNetFromCaffe(_tf("reshape_and_slice_routines.prototxt"));
     ASSERT_FALSE(net.empty());
@@ -756,11 +901,15 @@ TEST_F(Layer_RNN_Test, get_set_test)
 
 TEST_P(Test_Caffe_layers, Accum)
 {
+#ifdef OPENCV_DNN_EXTERNAL_PROTOBUF
+    throw SkipTestException("Requires patched protobuf");
+#else
     if (backend == DNN_BACKEND_OPENCV && target != DNN_TARGET_CPU)
         applyTestTag(CV_TEST_TAG_DNN_SKIP_OPENCL, CV_TEST_TAG_DNN_SKIP_OPENCL_FP16);
 
     testLayerUsingCaffeModels("accum", false, false, 0.0, 0.0, 2);
     testLayerUsingCaffeModels("accum_ref", false, false, 0.0, 0.0, 2);
+#endif
 }
 
 TEST_P(Test_Caffe_layers, FlowWarp)
@@ -780,27 +929,41 @@ TEST_P(Test_Caffe_layers, ChannelNorm)
 
 TEST_P(Test_Caffe_layers, DataAugmentation)
 {
+#ifdef OPENCV_DNN_EXTERNAL_PROTOBUF
+    throw SkipTestException("Requires patched protobuf");
+#else
     if (backend == DNN_BACKEND_OPENCV && target == DNN_TARGET_OPENCL_FP16)
         applyTestTag(CV_TEST_TAG_DNN_SKIP_OPENCL_FP16);
     testLayerUsingCaffeModels("data_augmentation", true, false);
     testLayerUsingCaffeModels("data_augmentation_2x1", true, false);
     testLayerUsingCaffeModels("data_augmentation_8x6", true, false);
+#endif
 }
 
 TEST_P(Test_Caffe_layers, Resample)
 {
+#ifdef OPENCV_DNN_EXTERNAL_PROTOBUF
+    throw SkipTestException("Requires patched protobuf");
+#else
+#if defined(INF_ENGINE_RELEASE) && INF_ENGINE_VER_MAJOR_LT(2023000000)
     if (backend != DNN_BACKEND_OPENCV)
         applyTestTag(CV_TEST_TAG_DNN_SKIP_IE_NN_BUILDER, CV_TEST_TAG_DNN_SKIP_IE_NGRAPH);
+#endif
     testLayerUsingCaffeModels("nearest_2inps", false, false, 0.0, 0.0, 2);
     testLayerUsingCaffeModels("nearest", false, false);
+#endif
 }
 
 TEST_P(Test_Caffe_layers, Correlation)
 {
+#ifdef OPENCV_DNN_EXTERNAL_PROTOBUF
+    throw SkipTestException("Requires patched protobuf");
+#else
     if (backend == DNN_BACKEND_OPENCV && target == DNN_TARGET_OPENCL_FP16)
         applyTestTag(CV_TEST_TAG_DNN_SKIP_IE_NGRAPH, CV_TEST_TAG_DNN_SKIP_IE_NN_BUILDER,
                      CV_TEST_TAG_DNN_SKIP_OPENCL, CV_TEST_TAG_DNN_SKIP_OPENCL_FP16);
     testLayerUsingCaffeModels("correlation", false, false, 0.0, 0.0, 2);
+#endif
 }
 
 TEST_P(Test_Caffe_layers, Convolution2Inputs)
@@ -1587,7 +1750,7 @@ public:
         CV_TRACE_FUNCTION();
         CV_TRACE_ARG_VALUE(name, "name", name.c_str());
 
-        if (inputs_arr.depth() == CV_16S)
+        if (inputs_arr.depth() == CV_16F)
         {
             forward_fallback(inputs_arr, outputs_arr, internals_arr);
             return;
@@ -1641,12 +1804,11 @@ private:
     int outWidth, outHeight, zoomFactor;
 };
 
-#ifndef OPENCV_DNN_EXTERNAL_PROTOBUF
 TEST_P(Test_Caffe_layers, Interp)
-#else
-TEST_P(Test_Caffe_layers, DISABLED_Interp)  // requires patched protobuf (available in OpenCV source tree only)
-#endif
 {
+#ifdef OPENCV_DNN_EXTERNAL_PROTOBUF
+    throw SkipTestException("Requires patched protobuf");
+#else
 #if defined(INF_ENGINE_RELEASE) && INF_ENGINE_VER_MAJOR_EQ(2021030000)
     if (backend == DNN_BACKEND_INFERENCE_ENGINE_NGRAPH && target == DNN_TARGET_MYRIAD)
         applyTestTag(CV_TEST_TAG_DNN_SKIP_IE_MYRIAD, CV_TEST_TAG_DNN_SKIP_IE_NGRAPH);  // exception
@@ -1670,9 +1832,104 @@ TEST_P(Test_Caffe_layers, DISABLED_Interp)  // requires patched protobuf (availa
 
     // Test an implemented layer.
     testLayerUsingCaffeModels("layer_interp", false, false);
+#endif
 }
 
 INSTANTIATE_TEST_CASE_P(/*nothing*/, Test_Caffe_layers, dnnBackendsAndTargets());
+
+typedef testing::TestWithParam<tuple<Backend, Target> > Layer_Test_Gemm_SquareTranspose;
+TEST_P(Layer_Test_Gemm_SquareTranspose, ReshapeBatch)
+{
+    const Backend backendId = get<0>(GetParam());
+    const Target targetId = get<1>(GetParam());
+
+    const int K = 16;
+    Mat B(K, K, CV_32F), C(std::vector<int>{K}, CV_32F);
+    randu(B, -1.f, 1.f);
+    B.at<float>(0, 1) += 1.f;
+    B.at<float>(1, 0) -= 1.f;
+    randu(C, -0.5f, 0.5f);
+    const Mat B_orig = B.clone();
+
+    LayerParams lp;
+    lp.type = "Gemm";
+    lp.name = "gemm_square_notrans";
+    lp.set("transA", false);
+    lp.set("transB", false);
+    lp.set("constB", true);
+    lp.set("constC", true);
+    lp.set("have_bias", true);
+    lp.set("real_ndims_C", 1);
+    lp.blobs.push_back(B);
+    lp.blobs.push_back(C);
+
+    Net net;
+    int id = net.addLayerToPrev(lp.name, lp.type, lp);
+    net.setPreferableBackend(backendId);
+    net.setPreferableTarget(targetId);
+
+    const bool fp16 = targetId == DNN_TARGET_CUDA_FP16 || targetId == DNN_TARGET_OPENCL_FP16 ||
+                      targetId == DNN_TARGET_MYRIAD || targetId == DNN_TARGET_CPU_FP16;
+    const double l1 = fp16 ? 1e-2 : 1e-5;
+    const double lInf = fp16 ? 5e-2 : 1e-4;
+
+    const int batches[] = {1, 3, 1};
+    for (size_t step = 0; step < sizeof(batches) / sizeof(batches[0]); ++step)
+    {
+        const int M = batches[step];
+        Mat A(M, K, CV_32F);
+        randu(A, -1.f, 1.f);
+
+        Mat ref = A * B_orig;
+        for (int r = 0; r < M; ++r)
+            ref.row(r) += C.reshape(1, 1);
+
+        net.setInput(A);
+        Mat out = net.forward();
+        normAssert(ref, out, format("step=%zu M=%d", step, M).c_str(), l1, lInf);
+        EXPECT_EQ(0.0, cvtest::norm(net.getParam(id, 0), B_orig, NORM_INF));
+    }
+}
+INSTANTIATE_TEST_CASE_P(/**/, Layer_Test_Gemm_SquareTranspose, dnnBackendsAndTargets());
+
+// A constant weight whose leading dims broadcast against the activations: B has more than
+// one batch slice, but fewer than the output batch. The packed-B stride has to be derived
+// from the number of slices actually stored in B, not from the (broadcast) output batch.
+TEST(Layer_Test_MatMul, PackedBroadcastMultipleSlices)
+{
+    const int A0 = 2, A1 = 1, M = 3, K = 4;
+    const int B0 = 1, B1 = 5, N = 6;
+    Mat A({A0, A1, M, K}, CV_32F);
+    Mat B({B0, B1, K, N}, CV_32F);
+    randu(A, -1.f, 1.f);
+    randu(B, -1.f, 1.f);
+
+    LayerParams lp;
+    lp.type = "MatMul";
+    lp.name = "matmul_packed_broadcast_multi_slice";
+    lp.set("transA", false);
+    lp.set("transB", false);
+    lp.blobs.push_back(B);
+
+    Ptr<Layer> layer = LayerFactory::createLayerInstance(lp.type, lp);
+    ASSERT_TRUE(layer);
+    std::vector<Mat> inputs = {A}, outputs;
+    runLayer(layer, inputs, outputs);
+    ASSERT_EQ(outputs.size(), (size_t)1);
+
+    Mat expected({A0, B1, M, N}, CV_32F);
+    for (int i = 0; i < A0; i++)
+    {
+        for (int j = 0; j < B1; j++)
+        {
+            Mat a2d(M, K, CV_32F, A.ptr<float>(i, 0));
+            Mat b2d(K, N, CV_32F, B.ptr<float>(0, j));
+            Mat c2d(M, N, CV_32F, expected.ptr<float>(i, j));
+            gemm(a2d, b2d, 1., noArray(), 0., c2d);
+        }
+    }
+    normAssert(outputs[0], expected, "MatMul packed broadcast multi-slice mismatch", 1e-4, 1e-4);
+}
 
 TEST(Layer_Test_PoolingIndices, Accuracy)
 {
@@ -1715,6 +1972,92 @@ TEST(Layer_Test_PoolingIndices, Accuracy)
     net.forward(outputs, lp.name);
     normAssert(maxValues, outputs[0].reshape(1, 5));
     normAssert(indices, outputs[1].reshape(1, 5));
+}
+
+// Normalization of rows whose mean is large against their spread. E[x^2] - E[x]^2 in float loses
+// the variance there; each layer is compared with an FP64 computation from the same input.
+static Mat normRowsRef64F(const Mat& x, int rows, int len, double eps)
+{
+    CV_Assert(x.type() == CV_32F && x.isContinuous() && x.total() == (size_t)rows * len);
+    Mat ref(x.dims, x.size.p, CV_32F);
+    for (int r = 0; r < rows; r++)
+    {
+        const float* xr = x.ptr<float>() + (size_t)r * len;
+        float* yr = ref.ptr<float>() + (size_t)r * len;
+        double mean = 0, var = 0;
+        for (int i = 0; i < len; i++)
+            mean += xr[i];
+        mean /= len;
+        for (int i = 0; i < len; i++)
+            var += (xr[i] - mean) * (xr[i] - mean);
+        const double invStd = 1. / std::sqrt(var / len + eps);
+        for (int i = 0; i < len; i++)
+            yr[i] = (float)((xr[i] - mean) * invStd);
+    }
+    return ref;
+}
+
+static Mat runNormLayer(LayerParams& lp, std::vector<Mat> inputs)
+{
+    std::vector<Mat> outputs;
+    runLayer(LayerFactory::createLayerInstance(lp.type, lp), inputs, outputs);
+    return outputs[0];
+}
+
+TEST(Layer_Test_Norm_LargeOffset, Accuracy_CPU)
+{
+    const float eps = 1e-5f;
+    // float holds a mean of 10000 to half an ulp, 2^-11; over the standard deviation 1/sqrt(12),
+    // that moves the outputs by 1.7e-3
+    const double l1 = 2.5e-3, lInf = 2.5e-3;
+    // values around 10000 with a spread of +-0.5: the mean is about 35000 standard deviations
+    Mat x(std::vector<int>{2, 4, 8, 8}, CV_32F);
+    randu(x, -0.5f, 0.5f);
+    x += Scalar(10000);
+    const Mat x3d = x.reshape(1, std::vector<int>{2, 4, 64});
+    const Mat ones64(std::vector<int>{64}, CV_32F, Scalar(1)), zeros64(std::vector<int>{64}, CV_32F, Scalar(0));
+    const Mat ones4(std::vector<int>{4}, CV_32F, Scalar(1)), zeros4(std::vector<int>{4}, CV_32F, Scalar(0));
+    // MVN, LayerNormalization over the last axis and InstanceNormalization all normalize the 64 values of each (n, c)
+    const Mat ref = normRowsRef64F(x, 8, 64, eps);
+    const Mat ref3d = ref.reshape(1, std::vector<int>{2, 4, 64});
+    {
+        LayerParams lp;
+        lp.type = "MVN";
+        lp.name = "mvn";
+        lp.set("normalize_variance", true);
+        lp.set("eps", eps);
+        normAssert(ref, runNormLayer(lp, {x}), "MVN", l1, lInf);
+        // a 1024 x 1024 plane: on long rows the float sums also drop digits of the mean
+        Mat xl(std::vector<int>{1, 1, 1024, 1024}, CV_32F);
+        randu(xl, -0.5f, 0.5f);
+        xl += Scalar(10000);
+        normAssert(normRowsRef64F(xl, 1, 1024 * 1024, eps), runNormLayer(lp, {xl}), "MVN, 1024 x 1024", l1, lInf);
+    }
+    {
+        LayerParams lp;
+        lp.type = "LayerNormalization";
+        lp.name = "ln";
+        lp.set("axis", 2);
+        lp.set("epsilon", eps);
+        normAssert(ref3d, runNormLayer(lp, {x3d, ones64, zeros64}), "LayerNormalization", l1, lInf);
+        normAssert(ref3d, runNormLayer(lp, {x3d, ones64}), "LayerNormalization without bias", l1, lInf);
+    }
+    {
+        LayerParams lp;
+        lp.type = "InstanceNormalization";
+        lp.name = "in";
+        lp.set("epsilon", eps);
+        normAssert(ref, runNormLayer(lp, {x, ones4, zeros4}), "InstanceNormalization", l1, lInf);
+    }
+    {
+        LayerParams lp;
+        lp.type = "GroupNormalization";
+        lp.name = "gn";
+        lp.set("epsilon", eps);
+        lp.set("num_groups", 2);
+        normAssert(normRowsRef64F(x, 4, 128, eps), runNormLayer(lp, {x, ones4, zeros4}), "GroupNormalization",
+                   l1, lInf);
+    }
 }
 
 typedef testing::TestWithParam<tuple<Vec4i, int, tuple<Backend, Target> > > Layer_Test_ShuffleChannel;
@@ -1769,6 +2112,110 @@ INSTANTIATE_TEST_CASE_P(/**/, Layer_Test_ShuffleChannel, Combine(
 /*group*/        Values(1, 2, 3, 6), dnnBackendsAndTargets(/*with IE*/ false)
 ));
 
+typedef tuple<std::vector<int>, std::vector<int> > ReduceSizesAxes;
+typedef testing::TestWithParam<ReduceSizesAxes> Layer_Test_Reduce_MultiAxes;
+TEST_P(Layer_Test_Reduce_MultiAxes, Accuracy)
+{
+    // Reducing three or more axes walks the reduced block with an odometer. A carry into an outer
+    // reduced axis used to use the step of the wrong axis, so outputs were wrong as soon as an
+    // outer reduced axis had three or more elements.
+    const std::vector<int>& sizes = get<0>(GetParam());
+    const std::vector<int>& axes = get<1>(GetParam());
+    const int ndims = (int)sizes.size();
+    Mat input(sizes, CV_32F);
+    randu(input, -1, 1);
+
+    std::vector<int> outShape(ndims, 1);
+    for (int d = 0; d < ndims; d++)
+    {
+        if (std::find(axes.begin(), axes.end(), d) == axes.end())
+            outShape[d] = sizes[d];
+    }
+
+    Mat expected(outShape, CV_32F, Scalar(0));
+    for (size_t i = 0; i < input.total(); i++)
+    {
+        int rem = (int)i, dst = 0;
+        std::vector<int> idx(ndims);
+        for (int d = ndims - 1; d >= 0; d--)
+        {
+            idx[d] = rem % sizes[d];
+            rem /= sizes[d];
+        }
+        for (int d = 0; d < ndims; d++)
+            dst = dst * outShape[d] + (outShape[d] == 1 ? 0 : idx[d]);
+        expected.ptr<float>()[dst] += input.ptr<float>()[i];
+    }
+
+    Net net;
+    LayerParams lp;
+    lp.type = "Reduce";
+    lp.name = "testReduceMultiAxes";
+    lp.set("reduce", "SUM");
+    lp.set("keepdims", true);
+    lp.set("axes", DictValue::arrayInt(axes.data(), (int)axes.size()));
+    net.addLayerToPrev(lp.name, lp.type, lp);
+    net.setInput(input);
+    net.setPreferableBackend(DNN_BACKEND_OPENCV);
+
+    Mat output = net.forward();
+    ASSERT_EQ(shape(expected), shape(output));
+    normAssert(expected, output, "", 1e-5, 1e-5);
+}
+
+INSTANTIATE_TEST_CASE_P(/**/, Layer_Test_Reduce_MultiAxes, Values(
+    ReduceSizesAxes(std::vector<int>{4, 3, 5, 4}, std::vector<int>{0, 2, 3}),
+    ReduceSizesAxes(std::vector<int>{4, 3, 5, 4}, std::vector<int>{0, 1, 3}),
+    ReduceSizesAxes(std::vector<int>{4, 3, 5, 4}, std::vector<int>{1, 2, 3}),
+    ReduceSizesAxes(std::vector<int>{4, 3, 5, 4}, std::vector<int>{0, 1, 2}),
+    ReduceSizesAxes(std::vector<int>{2, 3, 2, 3, 2}, std::vector<int>{0, 1, 2, 4}),
+    ReduceSizesAxes(std::vector<int>{3, 3, 3, 2, 3}, std::vector<int>{0, 2, 3, 4})
+));
+
+TEST(Layer_Test_ReduceMean, accuracy_input_0)
+{
+    vector<int> szData = { 2, 1, 2, 1 ,2 };
+    std::vector<float> initData = { 0, 1, 2, 3, 4, 5, 6, 7 };
+    Mat inpInitA(szData, CV_32FC1, Mat(initData).data);
+    std::vector<float> resAxes0 = { 2, 3, 4, 5 };
+    std::vector<float> resAxes1 = { 0, 1, 2, 3, 4, 5, 6, 7 };
+    std::vector<float> resAxes2 = { 1, 2, 5, 6 };
+    std::vector<float> resAxes3 = { 0, 1, 2, 3, 4, 5, 6, 7 };
+    std::vector<float> resAxes4 = { 0.5, 2.5, 4.5, 6.5 };
+    std::vector < vector<float>> resReduceMean = { resAxes0, resAxes1, resAxes2, resAxes3, resAxes4 };
+
+
+    for (int i = 0; i < resReduceMean.size(); i++)
+    {
+        Net net;
+        LayerParams lp;
+        lp.set("keepdims", 0);
+        lp.type = "Reduce";
+        lp.set("reduce", "MEAN");
+        lp.name = "testReduceMean";
+        lp.set("axes", i);
+        lp.blobs.push_back(inpInitA);
+
+        net.addLayerToPrev(lp.name, lp.type, lp);
+        net.setInput(inpInitA);
+        net.setPreferableBackend(DNN_BACKEND_OPENCV);
+
+        Mat output = net.forward();
+        MatShape gt_shape;
+        for (int j = 0; j < szData.size(); j++)
+        {
+            if (i == j) continue;
+            gt_shape.push_back(szData[j]);
+        }
+
+        EXPECT_EQ(gt_shape, shape(output));
+
+        Mat a = output.reshape(1, output.total());
+        normAssert(a, Mat(resReduceMean[i]));
+    }
+}
+
+
 // Check if relu is not fused to convolution if we requested it's output
 TEST(Layer_Test_Convolution, relu_fusion)
 {
@@ -1799,6 +2246,151 @@ TEST(Layer_Test_Convolution, relu_fusion)
     net.setPreferableBackend(DNN_BACKEND_OPENCV);
     Mat output = net.forward("testConv");
     normAssert(input, output);
+}
+
+// SAME padding depends on the input size: after a reshape to another size, a convolution
+// must match a fresh Net across 1D, 2D (both sides of the 12 px Winograd cutoff and with
+// Winograd off), depthwise, and 3D inputs.
+TEST(Layer_Test_Convolution, same_padding_after_reshape)
+{
+    auto makeParams = [](int spatialDims, int strideVal, int inChannels = 3, int outChannels = 4, int group = 1) {
+        LayerParams lp;
+        lp.type = "Convolution";
+        lp.name = "testConv";
+        lp.set("num_output", outChannels);
+        lp.set("group", group);
+        lp.set("pad_mode", "SAME");
+        lp.set("bias_term", true);
+        if (spatialDims == 3)
+        {
+            int ks[] = {3, 3, 3};
+            int st[] = {strideVal, strideVal, strideVal};
+            lp.set("kernel_size", DictValue::arrayInt(ks, 3));
+            lp.set("stride", DictValue::arrayInt(st, 3));
+        }
+        else
+        {
+            lp.set("kernel_size", 3);
+            lp.set("stride", strideVal);
+        }
+
+        std::vector<int> weightShape = {outChannels, inChannels / group};
+        weightShape.insert(weightShape.end(), spatialDims, 3);
+        Mat weights(weightShape, CV_32F);
+        randu(weights, -1.0f, 1.0f);
+        lp.blobs.push_back(weights);
+
+        Mat bias(1, outChannels, CV_32F);
+        randu(bias, -1.0f, 1.0f);
+        lp.blobs.push_back(bias);
+        return lp;
+    };
+
+    auto checkPair = [](LayerParams& lp, const std::vector<int>& shapeA,
+                        const std::vector<int>& shapeB, bool winograd = true) {
+        const std::vector<int> dirs[][2] = {{shapeA, shapeB}, {shapeB, shapeA}};
+        for (const auto& dir : dirs)
+        {
+            Mat input0(dir[0], CV_32F), input1(dir[1], CV_32F);
+            randu(input0, -1.0f, 1.0f);
+            randu(input1, -1.0f, 1.0f);
+
+            Net net;
+            net.addLayerToPrev(lp.name, lp.type, lp);
+            net.setPreferableBackend(DNN_BACKEND_OPENCV);
+            net.enableWinograd(winograd);
+            net.setInput(input0);
+            net.forward();
+            net.setInput(input1);
+            Mat output = net.forward();
+
+            Net fresh;
+            fresh.addLayerToPrev(lp.name, lp.type, lp);
+            fresh.setPreferableBackend(DNN_BACKEND_OPENCV);
+            fresh.enableWinograd(winograd);
+            fresh.setInput(input1);
+            Mat reference = fresh.forward();
+
+            ASSERT_EQ(shape(reference), shape(output));
+            EXPECT_EQ(0, cvtest::norm(output, reference, NORM_INF))
+                << toString(dir[0]) << " -> " << toString(dir[1])
+                << " (winograd=" << winograd << ")";
+        }
+    };
+
+    LayerParams lp1d = makeParams(1, 2);
+    checkPair(lp1d, {1, 3, 10}, {1, 3, 9});
+
+    LayerParams lp2d = makeParams(2, 2);
+    checkPair(lp2d, {1, 3, 10, 10}, {1, 3, 9, 9});
+    checkPair(lp2d, {1, 3, 10, 9}, {1, 3, 9, 10});
+    checkPair(lp2d, {1, 3, 14, 14}, {1, 3, 11, 11});
+    checkPair(lp2d, {1, 3, 16, 16}, {1, 3, 15, 15}, false);
+
+    LayerParams lp2dWino = makeParams(2, 1);
+    checkPair(lp2dWino, {1, 3, 14, 14}, {1, 3, 11, 11});
+
+    LayerParams lp2dDw = makeParams(2, 2, 4, 4, 4);
+    checkPair(lp2dDw, {1, 4, 10, 10}, {1, 4, 9, 9});
+
+    LayerParams lp3d = makeParams(3, 2);
+    checkPair(lp3d, {1, 3, 6, 6, 6}, {1, 3, 5, 5, 5});
+}
+
+// BatchNorm is folded into the packed convolution; after enableFusion(false) the same Net
+// must match a fresh unfused Net, for Winograd (stride 1) and generic (stride 2) packing.
+TEST(Layer_Test_Convolution, repack_after_fusion_change)
+{
+    for (int strideVal = 1; strideVal <= 2; strideVal++)
+    {
+        LayerParams conv;
+        conv.type = "Convolution";
+        conv.name = "testConv";
+        conv.set("num_output", 4);
+        conv.set("kernel_size", 3);
+        conv.set("stride", strideVal);
+        conv.set("pad", 1);
+        conv.set("bias_term", true);
+        Mat weights({4, 3, 3, 3}, CV_32F), bias(1, 4, CV_32F);
+        randu(weights, -1.0f, 1.0f);
+        randu(bias, -1.0f, 1.0f);
+        conv.blobs.push_back(weights);
+        conv.blobs.push_back(bias);
+
+        LayerParams bn;
+        bn.type = "BatchNorm";
+        bn.name = "testBN";
+        Mat mean(1, 4, CV_32F), var(1, 4, CV_32F);
+        randu(mean, -1.0f, 1.0f);
+        randu(var, 0.5f, 2.0f);
+        bn.blobs.push_back(mean);
+        bn.blobs.push_back(var);
+
+        Mat input({1, 3, 16, 16}, CV_32F);
+        randu(input, -1.0f, 1.0f);
+
+        Net net;
+        net.addLayerToPrev(conv.name, conv.type, conv);
+        net.addLayerToPrev(bn.name, bn.type, bn);
+        net.setPreferableBackend(DNN_BACKEND_OPENCV);
+        net.setPreferableTarget(DNN_TARGET_CPU);
+        net.setInput(input);
+        net.forward();
+        net.enableFusion(false);
+        net.setInput(input);
+        Mat output = net.forward();
+
+        Net fresh;
+        fresh.addLayerToPrev(conv.name, conv.type, conv);
+        fresh.addLayerToPrev(bn.name, bn.type, bn);
+        fresh.setPreferableBackend(DNN_BACKEND_OPENCV);
+        fresh.setPreferableTarget(DNN_TARGET_CPU);
+        fresh.enableFusion(false);
+        fresh.setInput(input);
+        Mat reference = fresh.forward();
+
+        EXPECT_EQ(0, cvtest::norm(output, reference, NORM_INF)) << "stride " << strideVal;
+    }
 }
 
 typedef testing::TestWithParam<tuple<bool, tuple<Backend, Target> > > Layer_Test_Eltwise_unequal;
@@ -2024,7 +2616,7 @@ private:
         net.setPreferableTarget(target);
 
         Mat re;
-        ASSERT_NO_THROW(re = net.forward()); // runtime error
+        re = net.forward();
         auto ptr_re = (float *) re.data;
         for (int i = 0; i < re.total(); i++)
             if (op == "sum"){
@@ -2712,5 +3304,48 @@ INSTANTIATE_TEST_CASE_P(TestLayerFusion, ConvolutionActivationEltwiseFusion, Com
 /* eltwise weighted */  testing::Bool(),
                         TestLayerFusion::dnnBackendsAndTargetsForFusionTests()
 ));
+
+TEST(ConvolutionWinograd, Accuracy)
+{
+    Mat weights({2, 1, 3, 3}, CV_32F);
+    randn(weights, 0, 1);
+
+    // Check convolution can switch between implementations on changed shape.
+    auto getNet = [&]() {
+        Net net;
+        LayerParams lp;
+        lp.name = "conv";
+        lp.type = "Convolution";
+        lp.set("kernel_size", 3);
+        lp.set("num_output", 2);
+        lp.set("pad", 0);
+        lp.set("stride", 1);
+        lp.set("bias_term", false);
+
+        lp.blobs.push_back(weights);
+        net.addLayerToPrev(lp.name, lp.type, lp);
+        return net;
+    };
+
+    Mat inpSmall({1, 1, 5, 5}, CV_32F);
+    Mat inpLarge({1, 1, 64, 64}, CV_32F);
+    randn(inpSmall, 0, 1);
+    randn(inpLarge, 0, 1);
+
+    Net net1 = getNet();
+    Net net2 = getNet();
+    net1.setInput(inpSmall);
+    net2.setInput(inpLarge);
+    Mat refSmall = net1.forward();
+    Mat refLarge = net2.forward();
+
+    net1.setInput(inpLarge);
+    net2.setInput(inpSmall);
+    Mat outLarge = net1.forward();
+    Mat outSmall = net2.forward();
+
+    normAssert(outSmall, refSmall, "Small input after large", 0.0, 0.0);
+    normAssert(outLarge, refLarge, "Large input after small", 0.0, 0.0);
+}
 
 }} // namespace

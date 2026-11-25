@@ -138,7 +138,7 @@ inline double get_limit(cv::Point2d p, int row, double slope) {
 inline double log_gamma_windschitl(const double& x)
 {
     return 0.918938533204673 + (x-0.5)*log(x) - x
-         + 0.5*x*log(x*sinh(1/x) + 1/(810.0*pow(x, 6.0)));
+         + 0.5*x*log(x*sinh(1/x) + 1/(810.0*std::pow(x, 6)));
 }
 
 /**
@@ -156,7 +156,7 @@ inline double log_gamma_lanczos(const double& x)
     for(int n = 0; n < 7; ++n)
     {
         a -= log(x + double(n));
-        b += q[n] * pow(x, double(n));
+        b += q[n] * std::pow(x, n);
     }
     return a + log(b);
 }
@@ -214,7 +214,7 @@ public:
 /**
  * Draw lines on the given canvas.
  *
- * @param image     The image, where lines will be drawn.
+ * @param _image    The image, where lines will be drawn.
  *                  Should have the size of the image, where the lines were found
  * @param lines     The lines that need to be drawn
  */
@@ -226,7 +226,7 @@ public:
  * @param size      The size of the image, where lines1 and lines2 were found.
  * @param lines1    The first lines that need to be drawn. Color - Blue.
  * @param lines2    The second lines that need to be drawn. Color - Red.
- * @param image     An optional image, where lines will be drawn.
+ * @param _image    An optional image, where lines will be drawn.
  *                  Should have the size of the image, where the lines were found
  * @return          The number of mismatching pixels between lines1 and lines2.
  */
@@ -308,8 +308,6 @@ private:
  *
  * @param threshold      The minimum value of the angle that is considered defined, otherwise NOTDEF
  * @param n_bins         The number of bins with which gradients are ordered by, using bucket sort.
- * @param ordered_points Return: Vector of coordinate points that are pseudo ordered by magnitude.
- *                       Pixels would be ordered by norm value, up to a precision given by max_grad/n_bins.
  */
     void ll_angle(const double& threshold, const unsigned int& n_bins);
 
@@ -461,7 +459,8 @@ void LineSegmentDetectorImpl::flsd(std::vector<Vec4f>& lines,
         const double sprec = 3;
         const unsigned int h =  (unsigned int)(ceil(sigma * sqrt(2 * sprec * log(10.0))));
         Size ksize(1 + 2 * h, 1 + 2 * h); // kernel size
-        GaussianBlur(image, gaussian_img, ksize, sigma);
+        // the smoothing must not read pixels around a sub-matrix of a larger image
+        GaussianBlur(image, gaussian_img, ksize, sigma, 0, BORDER_DEFAULT | BORDER_ISOLATED);
         // Scale image to needed size
         resize(gaussian_img, scaled_image, Size(), SCALE, SCALE, INTER_LINEAR_EXACT);
         ll_angle(rho, N_BINS);
@@ -979,7 +978,6 @@ double LineSegmentDetectorImpl::rect_nfa(const rect& rec) const
     double top_y = ordered_y[0].y, bottom_y = ordered_y[2].y;
 
     // Loop around all points in the region and count those that are aligned.
-    std::vector<cv::Point> points;
     double left_limit, right_limit;
     for(int y = (int) ceil(top_y); y <= (int) ceil(bottom_y); ++y)
     {
@@ -1039,7 +1037,7 @@ double LineSegmentDetectorImpl::nfa(const int& n, const int& k, const double& p)
         bin_tail += term;
         if(bin_term < 1)
         {
-            double err = term * ((1 - pow(mult_term, double(n-i+1))) / (1 - mult_term) - 1);
+            double err = term * ((1 - std::pow(mult_term, double(n-i+1))) / (1 - mult_term) - 1);
             if(err < tolerance * fabs(-log10(bin_tail) - LOG_NT) * bin_tail) break;
         }
 
@@ -1078,6 +1076,10 @@ void LineSegmentDetectorImpl::drawSegments(InputOutputArray _image, InputArray l
     }
 
     Mat _lines = lines.getMat();
+    if (_lines.empty())
+    {
+        return;
+    }
     const int N = _lines.checkVector(4);
 
     CV_Assert(_lines.depth() == CV_32F || _lines.depth() == CV_32S);

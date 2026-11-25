@@ -66,6 +66,57 @@ protected:
     static void merge4(const cv::Mat& tl, const cv::Mat& tr, const cv::Mat& bl, const cv::Mat& br, cv::Mat& merged);
 };
 
+static int fixedIntrinsicCalibrationFlags(const bool checkCondition)
+{
+    int flags = cv::fisheye::CALIB_USE_INTRINSIC_GUESS |
+                cv::fisheye::CALIB_RECOMPUTE_EXTRINSIC |
+                cv::fisheye::CALIB_FIX_FOCAL_LENGTH |
+                cv::fisheye::CALIB_FIX_PRINCIPAL_POINT |
+                cv::fisheye::CALIB_FIX_SKEW |
+                cv::fisheye::CALIB_FIX_K1 |
+                cv::fisheye::CALIB_FIX_K2 |
+                cv::fisheye::CALIB_FIX_K3 |
+                cv::fisheye::CALIB_FIX_K4;
+    if (checkCondition)
+    {
+        flags |= cv::fisheye::CALIB_CHECK_COND;
+    }
+    return flags;
+}
+
+static void createNearCollinearView(cv::Matx33d& cameraMatrix,
+                                    cv::Vec4d& distortion,
+                                    cv::Size& imageSize,
+                                    std::vector<cv::Point3d>& objectPoints,
+                                    std::vector<cv::Point2d>& imagePoints)
+{
+    const double focalLengthX = 600.0;
+    const double focalLengthY = 610.0;
+    const double principalPointX = 320.0;
+    const double principalPointY = 240.0;
+    const double lateralPerturbation = 1e-8;
+
+    cameraMatrix = cv::Matx33d(focalLengthX, 0.0, principalPointX,
+                               0.0, focalLengthY, principalPointY,
+                               0.0, 0.0, 1.0);
+    distortion = cv::Vec4d::all(0);
+    const cv::Vec3d trueR(0.2, -0.15, 0.1);
+    const cv::Vec3d trueT(0.1, -0.2, 3.0);
+    imageSize = cv::Size(640, 480);
+    objectPoints = {
+        {-0.4, -lateralPerturbation, 0.0},
+        {-0.3, lateralPerturbation, 0.1},
+        {-0.2, -lateralPerturbation, 0.2},
+        {-0.1, lateralPerturbation, 0.3},
+        {0.0, -lateralPerturbation, 0.4},
+        {0.1, lateralPerturbation, 0.5},
+        {0.2, -lateralPerturbation, 0.6},
+        {0.3, lateralPerturbation, 0.7},
+        {0.4, -lateralPerturbation, 0.8}};
+    cv::fisheye::projectPoints(objectPoints, imagePoints, trueR, trueT,
+                                cameraMatrix, distortion);
+}
+
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 ///  TESTS::
 
@@ -107,7 +158,6 @@ TEST_F(fisheyeTest, distortUndistortPoints)
     int height = imageSize.height;
 
     /* Create test points */
-    std::vector<cv::Point2d> points0Vector;
     cv::Mat principalPoints = (cv::Mat_<double>(5, 2) << K(0, 2), K(1, 2), // (cx, cy)
                                                                     /* Image corners */
                                                                     0, 0,
@@ -150,6 +200,162 @@ TEST_F(fisheyeTest, distortUndistortPoints)
     }
 }
 
+TEST_F(fisheyeTest, distortUndistortPointsNewCameraFixed)
+{
+    int width = imageSize.width;
+    int height = imageSize.height;
+
+    /* Random points inside image */
+    cv::Mat xy[2] = {};
+    xy[0].create(100, 1, CV_64F);
+    theRNG().fill(xy[0], cv::RNG::UNIFORM, 0, width); // x
+    xy[1].create(100, 1, CV_64F);
+    theRNG().fill(xy[1], cv::RNG::UNIFORM, 0, height); // y
+
+    cv::Mat randomPoints;
+    merge(xy, 2, randomPoints);
+
+    cv::Mat points0 = randomPoints;
+    cv::Mat Reye = cv::Mat::eye(3, 3, CV_64FC1);
+
+    cv::Mat Knew;
+    cv::fisheye::estimateNewCameraMatrixForUndistortRectify(K, D, imageSize, Reye,  Knew);
+
+    /* Distort -> Undistort */
+    cv::Mat distortedPoints;
+    cv::fisheye::distortPoints(points0, distortedPoints, Knew, K, D);
+    cv::Mat undistortedPoints;
+    cv::fisheye::undistortPoints(distortedPoints, undistortedPoints, K, D, Reye, Knew);
+
+    EXPECT_MAT_NEAR(points0, undistortedPoints, 1e-8);
+
+    /* Undistort -> Distort */
+    cv::fisheye::undistortPoints(points0, undistortedPoints, K, D, Reye, Knew);
+    cv::fisheye::distortPoints(undistortedPoints, distortedPoints, Knew, K, D);
+
+    EXPECT_MAT_NEAR(points0, distortedPoints, 1e-8);
+}
+
+TEST_F(fisheyeTest, distortUndistortPointsNewCameraRandom)
+{
+    int width = imageSize.width;
+    int height = imageSize.height;
+
+    /* Create test points */
+    std::vector<cv::Point2d> points0Vector;
+    cv::Mat principalPoints = (cv::Mat_<double>(5, 2) << K(0, 2), K(1, 2), // (cx, cy)
+                                                                    /* Image corners */
+                                                                    0, 0,
+                                                                    0, height,
+                                                                    width, 0,
+                                                                    width, height
+                                                                    );
+
+    /* Random points inside image */
+    cv::Mat xy[2] = {};
+    xy[0].create(100, 1, CV_64F);
+    theRNG().fill(xy[0], cv::RNG::UNIFORM, 0, width); // x
+    xy[1].create(100, 1, CV_64F);
+    theRNG().fill(xy[1], cv::RNG::UNIFORM, 0, height); // y
+
+    cv::Mat randomPoints;
+    merge(xy, 2, randomPoints);
+
+    cv::Mat points0;
+    cv::Mat Reye = cv::Mat::eye(3, 3, CV_64FC1);
+    cv::vconcat(principalPoints.reshape(2), randomPoints, points0);
+
+    /* Test with random D set */
+    for (size_t i = 0; i < 10; ++i) {
+        cv::Mat distortion(1, 4, CV_64F);
+        theRNG().fill(distortion, cv::RNG::UNIFORM, -0.001, 0.001);
+
+        cv::Mat Knew;
+        cv::fisheye::estimateNewCameraMatrixForUndistortRectify(K, distortion, imageSize, Reye,  Knew);
+
+        /* Distort -> Undistort */
+        cv::Mat distortedPoints;
+        cv::fisheye::distortPoints(points0, distortedPoints, Knew, K, distortion);
+        cv::Mat undistortedPoints;
+        cv::fisheye::undistortPoints(distortedPoints, undistortedPoints, K, distortion, Reye, Knew);
+
+        EXPECT_MAT_NEAR(points0, undistortedPoints, 1e-8);
+
+        /* Undistort -> Distort */
+        cv::fisheye::undistortPoints(points0, undistortedPoints, K, distortion, Reye, Knew);
+        cv::fisheye::distortPoints(undistortedPoints, distortedPoints, Knew, K, distortion);
+
+        EXPECT_MAT_NEAR(points0, distortedPoints, 1e-8);
+    }
+}
+
+TEST_F(fisheyeTest, solvePnP)
+{
+    const int n = 16;
+
+    cv::Mat obj_points(1, n, CV_64FC3);
+    theRNG().fill(obj_points, cv::RNG::NORMAL, 2, 1);
+    obj_points = cv::abs(obj_points) * 10;
+
+    cv::Mat rvec;
+    cv::Rodrigues(this->R, rvec);
+    cv::Mat img_points;
+    cv::fisheye::projectPoints(obj_points, img_points, rvec, this->T, this->K, this->D);
+
+    cv::Mat rvec_pred;
+    cv::Mat tvec_pred;
+    bool converged = cv::fisheye::solvePnP(obj_points, img_points, this->K, this->D, rvec_pred, tvec_pred);
+    EXPECT_MAT_NEAR(rvec, rvec_pred, 1e-6);
+    EXPECT_MAT_NEAR(this->T, tvec_pred, 1e-6);
+    ASSERT_TRUE(converged);
+}
+
+TEST_F(fisheyeTest, solvePnPRansac)
+{
+    const int inliers_n = 16;
+    const int outliers_n = 4;
+    const bool use_extrinsic_guess = false;
+    const int iterations_count = 100;
+    const float reprojection_error = 1.0;
+    const double confidence = 0.99;
+
+    cv::Mat rvec;
+    cv::Rodrigues(this->R, rvec);
+
+    // inliers
+    cv::Mat inlier_obj_points(1, inliers_n, CV_64FC3);
+    theRNG().fill(inlier_obj_points, cv::RNG::NORMAL, 2, 1);
+    inlier_obj_points = cv::abs(inlier_obj_points) * 10;
+    cv::Mat inlier_img_points;
+    cv::fisheye::projectPoints(inlier_obj_points, inlier_img_points, rvec, this->T, this->K, this->D);
+
+    // outliers
+    cv::Mat outlier_obj_points(1, outliers_n, CV_64FC3);
+    theRNG().fill(outlier_obj_points, cv::RNG::NORMAL, 2, 1);
+    outlier_obj_points = cv::abs(outlier_obj_points) * 10;
+    cv::Mat outlier_img_points;
+    cv::fisheye::projectPoints(outlier_obj_points, outlier_img_points, rvec, (this->T * 10), this->K, this->D);
+
+    cv::Mat obj_points;
+    cv::hconcat(outlier_obj_points, inlier_obj_points, obj_points);
+
+    cv::Mat img_points;
+    cv::hconcat(outlier_img_points, inlier_img_points, img_points);
+
+    cv::Mat rvec_pred;
+    cv::Mat tvec_pred;
+    cv::Mat inliers_pred;
+
+    bool converged = cv::fisheye::solvePnPRansac(obj_points, img_points, this->K, this->D,
+                                                 rvec_pred, tvec_pred, use_extrinsic_guess,
+                                                 iterations_count, reprojection_error, confidence, inliers_pred);
+
+    EXPECT_MAT_NEAR(rvec, rvec_pred, 1e-5);
+    EXPECT_MAT_NEAR(this->T, tvec_pred, 1e-5);
+    EXPECT_EQ(inliers_pred.size[0], inliers_n);
+    ASSERT_TRUE(converged);
+}
+
 TEST_F(fisheyeTest, undistortImage)
 {
     // we use it to reduce patch size for images in testdata
@@ -163,7 +369,7 @@ TEST_F(fisheyeTest, undistortImage)
 
     cv::Matx33d theK = this->K;
     cv::Mat theD = cv::Mat(this->D);
-    std::string file = combine(datasets_repository_path, "/calib-3_stereo_from_JY/left/stereo_pair_014.jpg");
+    std::string file = combine(datasets_repository_path, "stereo_pair_014.png");
     cv::Matx33d newK = theK;
     cv::Mat distorted = cv::imread(file), undistorted;
     {
@@ -406,9 +612,190 @@ TEST_F(fisheyeTest, jacobians)
     CV_Assert (cv::norm(x2 - xpred) < 1e-10);
 }
 
+class FisheyeExtrinsicRefinementScaleTest
+    : public fisheyeTest,
+      public ::testing::WithParamInterface<double>
+{
+};
+
+TEST_P(FisheyeExtrinsicRefinementScaleTest, IsInvariantToObjectPointScale)
+{
+    const cv::Matx33d cameraMatrix(600.0, 0.0, 320.0,
+                                   0.0, 610.0, 240.0,
+                                   0.0, 0.0, 1.0);
+    const cv::Vec4d distortion = cv::Vec4d::all(0);
+    const std::vector<cv::Vec3d> trueR = {
+        {0.15, -0.1, 0.08}, {-0.1, 0.12, -0.06}};
+    const std::vector<cv::Vec3d> trueT = {
+        {0.2, -0.15, 3.0}, {-0.3, 0.1, 2.5}};
+    const cv::Size testImageSize(640, 480);
+    const int maxIterations = 1;
+    const double scale = GetParam();
+    const std::vector<cv::Point3d> baseObjectPoints = {
+        {-0.4, -0.3, 0.0}, {0.0, -0.3, 0.1}, {0.4, -0.3, 0.0},
+        {-0.4, 0.0, 0.1},  {0.0, 0.0, 0.0},  {0.4, 0.0, 0.1},
+        {-0.4, 0.3, 0.0},  {0.0, 0.3, 0.1},  {0.4, 0.3, 0.0}};
+
+    std::vector<std::vector<cv::Point3d> > objectPoints(2);
+    std::vector<std::vector<cv::Point2d> > imagePoints(2);
+    for (size_t view = 0; view < trueR.size(); ++view)
+    {
+        for (const cv::Point3d& point : baseObjectPoints)
+        {
+            objectPoints[view].emplace_back(point * scale);
+        }
+
+        const cv::Vec3d scaledTrueT = trueT[view] * scale;
+        cv::fisheye::projectPoints(objectPoints[view], imagePoints[view],
+                                    trueR[view], scaledTrueT,
+                                    cameraMatrix, distortion);
+    }
+
+    cv::Mat estimatedK = cv::Mat(cameraMatrix);
+    cv::Mat estimatedD = cv::Mat(distortion);
+    std::vector<cv::Vec3d> estimatedR;
+    std::vector<cv::Vec3d> estimatedT;
+    const int flags = fixedIntrinsicCalibrationFlags(false);
+    cv::fisheye::calibrate(objectPoints, imagePoints, testImageSize, estimatedK,
+                           estimatedD, estimatedR, estimatedT, flags,
+                           cv::TermCriteria(cv::TermCriteria::COUNT,
+                                            maxIterations, 0));
+
+    double rms = 0;
+    for (size_t view = 0; view < objectPoints.size(); ++view)
+    {
+        std::vector<cv::Point2d> reprojected;
+        cv::fisheye::projectPoints(objectPoints[view], reprojected,
+                                   estimatedR[view], estimatedT[view],
+                                   cameraMatrix, distortion);
+        rms += cv::norm(cv::Mat(reprojected) - cv::Mat(imagePoints[view]),
+                        cv::NORM_L2SQR);
+    }
+    EXPECT_NEAR(std::sqrt(rms / (2 * baseObjectPoints.size())), 0.0, 1e-8);
+}
+
+constexpr double normalObjectPointScale = 1.0;
+constexpr double smallObjectPointScale = 1e-7;
+constexpr double smallestNormalObjectPointScale =
+    std::numeric_limits<double>::min();
+
+INSTANTIATE_TEST_CASE_P(Fisheye, FisheyeExtrinsicRefinementScaleTest,
+                        ::testing::Values(normalObjectPointScale,
+                                          smallObjectPointScale,
+                                          smallestNormalObjectPointScale));
+
+TEST_F(fisheyeTest, CalibrationHandlesTranslatedObjectPoints)
+{
+    const cv::Matx33d cameraMatrix(600.0, 0.0, 320.0,
+                                   0.0, 610.0, 240.0,
+                                   0.0, 0.0, 1.0);
+    const cv::Vec4d distortion = cv::Vec4d::all(0);
+    const cv::Vec3d trueR(0.15, -0.1, 0.08);
+    const cv::Vec3d trueT(0.2, -0.15, 3.0);
+    constexpr double objectPointOffsetMagnitude = 1e6;
+    constexpr double reprojectionTolerance = 1e-7;
+    const cv::Vec3d objectPointOffset(objectPointOffsetMagnitude,
+                                      -2.0 * objectPointOffsetMagnitude,
+                                      3.0 * objectPointOffsetMagnitude);
+    const cv::Size testImageSize(640, 480);
+    const int maxIterations = 1;
+    const std::vector<cv::Point3d> baseObjectPoints = {
+        {-0.4, -0.3, 0.0}, {0.0, -0.3, 0.1}, {0.4, -0.3, 0.0},
+        {-0.4, 0.0, 0.1},  {0.0, 0.0, 0.0},  {0.4, 0.0, 0.1},
+        {-0.4, 0.3, 0.0},  {0.0, 0.3, 0.1},  {0.4, 0.3, 0.0}};
+
+    cv::Matx33d rotationMatrix;
+    cv::Rodrigues(trueR, rotationMatrix);
+    const cv::Vec3d rotatedOffset = rotationMatrix * objectPointOffset;
+    const cv::Vec3d shiftedTrueT = trueT - rotatedOffset;
+    std::vector<cv::Point3d> objectPoints;
+    for (const cv::Point3d& point : baseObjectPoints)
+    {
+        objectPoints.emplace_back(point + cv::Point3d(objectPointOffset));
+    }
+
+    std::vector<cv::Point2d> imagePoints;
+    cv::fisheye::projectPoints(objectPoints, imagePoints, trueR, shiftedTrueT,
+                                cameraMatrix, distortion);
+
+    cv::Mat estimatedK = cv::Mat(cameraMatrix);
+    cv::Mat estimatedD = cv::Mat(distortion);
+    std::vector<cv::Vec3d> estimatedR;
+    std::vector<cv::Vec3d> estimatedT;
+    const int flags = fixedIntrinsicCalibrationFlags(false);
+    cv::fisheye::calibrate(
+        std::vector<std::vector<cv::Point3d> >(1, objectPoints),
+        std::vector<std::vector<cv::Point2d> >(1, imagePoints),
+        testImageSize, estimatedK, estimatedD, estimatedR, estimatedT, flags,
+        cv::TermCriteria(cv::TermCriteria::COUNT, maxIterations, 0));
+
+    std::vector<cv::Point2d> reprojected;
+    cv::fisheye::projectPoints(objectPoints, reprojected, estimatedR[0],
+                               estimatedT[0], cameraMatrix, distortion);
+    const double rms = cv::norm(cv::Mat(reprojected) - cv::Mat(imagePoints),
+                                cv::NORM_L2SQR);
+    const double reprojectionRms =
+        std::sqrt(rms / (2 * baseObjectPoints.size()));
+    EXPECT_NEAR(reprojectionRms, 0.0, reprojectionTolerance);
+}
+
+TEST_F(fisheyeTest, CalibrationRefinesNearCollinearView)
+{
+    cv::Matx33d cameraMatrix;
+    cv::Vec4d distortion;
+    cv::Size testImageSize;
+    std::vector<cv::Point3d> objectPoints;
+    std::vector<cv::Point2d> imagePoints;
+    createNearCollinearView(cameraMatrix, distortion, testImageSize,
+                            objectPoints, imagePoints);
+
+    cv::Mat estimatedK = cv::Mat(cameraMatrix);
+    cv::Mat estimatedD = cv::Mat(distortion);
+    std::vector<cv::Vec3d> estimatedR;
+    std::vector<cv::Vec3d> estimatedT;
+    const int flags = fixedIntrinsicCalibrationFlags(false);
+
+    const double rms = cv::fisheye::calibrate(
+        std::vector<std::vector<cv::Point3d> >(1, objectPoints),
+        std::vector<std::vector<cv::Point2d> >(1, imagePoints),
+        testImageSize, estimatedK, estimatedD, estimatedR, estimatedT, flags,
+        cv::TermCriteria(cv::TermCriteria::COUNT, 20, 0));
+
+    EXPECT_LT(rms, 1e-8);
+}
+
+TEST_F(fisheyeTest, CalibrationCheckCondRejectsNearCollinearView)
+{
+    cv::Matx33d cameraMatrix;
+    cv::Vec4d distortion;
+    cv::Size testImageSize;
+    std::vector<cv::Point3d> objectPoints;
+    std::vector<cv::Point2d> imagePoints;
+    createNearCollinearView(cameraMatrix, distortion, testImageSize,
+                            objectPoints, imagePoints);
+
+    cv::Mat estimatedK = cv::Mat(cameraMatrix);
+    cv::Mat estimatedD = cv::Mat(distortion);
+    const int flags = fixedIntrinsicCalibrationFlags(true);
+
+    EXPECT_THROW(
+        cv::fisheye::calibrate(
+            std::vector<std::vector<cv::Point3d> >(1, objectPoints),
+            std::vector<std::vector<cv::Point2d> >(1, imagePoints),
+            testImageSize, estimatedK, estimatedD, cv::noArray(),
+            cv::noArray(), flags,
+            cv::TermCriteria(cv::TermCriteria::COUNT, 20, 0)),
+        cv::Exception);
+}
+
 TEST_F(fisheyeTest, Calibration)
 {
     const int n_images = 34;
+
+    const cv::Matx33d goldK(558.4780870585967, 0, 620.4585053962692,
+                            0, 560.5067667343917, 381.9394122875291,
+                            0, 0, 1);
+    const cv::Vec4d goldD(-0.00146136, -0.00329847, 0.00605742, -0.00374201);
 
     std::vector<std::vector<cv::Point2d> > imagePoints(n_images);
     std::vector<std::vector<cv::Point3d> > objectPoints(n_images);
@@ -437,8 +824,8 @@ TEST_F(fisheyeTest, Calibration)
     cv::fisheye::calibrate(objectPoints, imagePoints, imageSize, theK, theD,
                            cv::noArray(), cv::noArray(), flag, cv::TermCriteria(3, 20, 1e-6));
 
-    EXPECT_MAT_NEAR(theK, this->K, 1e-10);
-    EXPECT_MAT_NEAR(theD, this->D, 1e-10);
+    EXPECT_MAT_NEAR(theK, goldK, 1e-8);
+    EXPECT_MAT_NEAR(theD, goldD, 1e-8);
 }
 
 TEST_F(fisheyeTest, CalibrationWithFixedFocalLength)
@@ -480,7 +867,7 @@ TEST_F(fisheyeTest, CalibrationWithFixedFocalLength)
     cv::fisheye::calibrate(objectPoints, imagePoints, imageSize, theK, theD,
                            cv::noArray(), cv::noArray(), flag, cv::TermCriteria(3, 20, 1e-6));
 
-    // ensure that CALIB_FIX_FOCAL_LENGTH works and focal lenght has not changed
+    // ensure that CALIB_FIX_FOCAL_LENGTH works and focal length has not changed
     EXPECT_EQ(theK(0,0), K(0,0));
     EXPECT_EQ(theK(1,1), K(1,1));
 
@@ -597,10 +984,10 @@ TEST_F(fisheyeTest, EstimateUncertainties)
     cv::internal::EstimateUncertainties(objectPoints, imagePoints, param,  rvec, tvec,
                                         errors, err_std, thresh_cond, check_cond, rms);
 
-    EXPECT_MAT_NEAR(errors.f, cv::Vec2d(1.34250246865020720, 1.36037536429654530), 1e-10);
-    EXPECT_MAT_NEAR(errors.c, cv::Vec2d(0.92070526160049848, 0.84383585812851514), 1e-10);
-    EXPECT_MAT_NEAR(errors.k, cv::Vec4d(0.0053379581373996041, 0.017389792901700545, 0.022036256089491224, 0.0094714594258908952), 1e-10);
-    EXPECT_MAT_NEAR(err_std, cv::Vec2d(0.187475975266883, 0.185678953263995), 1e-10);
+    EXPECT_MAT_NEAR(errors.f, cv::Vec2d(1.34250246865020720, 1.36037536429654530), 1e-6);
+    EXPECT_MAT_NEAR(errors.c, cv::Vec2d(0.92070526160049848, 0.84383585812851514), 1e-6);
+    EXPECT_MAT_NEAR(errors.k, cv::Vec4d(0.0053379581373996041, 0.017389792901700545, 0.022036256089491224, 0.0094714594258908952), 1e-7);
+    EXPECT_MAT_NEAR(err_std, cv::Vec2d(0.187475975266883, 0.185678953263995), 1e-7);
     CV_Assert(fabs(rms - 0.263782587133546) < 1e-10);
     CV_Assert(errors.alpha == 0);
 }

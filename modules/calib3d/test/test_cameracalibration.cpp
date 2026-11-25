@@ -40,7 +40,6 @@
 //M*/
 
 #include "test_precomp.hpp"
-#include "opencv2/calib3d/calib3d_c.h"
 
 namespace opencv_test { namespace {
 
@@ -627,7 +626,7 @@ void CV_CameraCalibrationTest::run( int start_from )
         if( code < 0 )
             break;
 
-        /* ----- Compare rot matrixs ----- */
+        /* ----- Compare rot matrices ----- */
         CV_Assert(rotMatrs.size() == (size_t)numImages);
         CV_Assert(transVects.size() == (size_t)numImages);
 
@@ -647,7 +646,7 @@ void CV_CameraCalibrationTest::run( int start_from )
         if( code < 0 )
             break;
 
-        /* ----- Compare rot matrixs ----- */
+        /* ----- Compare rot matrices ----- */
         code = compare(transVects[0].val, goodTransVects[0].val, 3*numImages, 0.1, "translation vectors");
         if( code < 0 )
             break;
@@ -754,7 +753,7 @@ void CV_CameraCalibrationTest_CPP::calibrate(Size imageSize,
         Mat(_objectPoints[i]).convertTo(objectPoints[i], CV_32F);
     }
 
-    size_t nstddev0 = CV_CALIB_NINTRINSIC + imageCount*6, nstddev1 = nstddev0 + _imagePoints[0].size()*3;
+    size_t nstddev0 = CALIB_NINTRINSIC + imageCount*6, nstddev1 = nstddev0 + _imagePoints[0].size()*3;
     for( i = nstddev0; i < nstddev1; i++ )
     {
         stdDevs[i] = 0.0;
@@ -1388,8 +1387,8 @@ void CV_StereoCalibrationTest::run( int )
 
         for( int i = 0; i < nframes; i++ )
         {
-            Mat left = imread(imglist[i*2]);
-            Mat right = imread(imglist[i*2+1]);
+            Mat left = imread(imglist[i*2], IMREAD_GRAYSCALE);
+            Mat right = imread(imglist[i*2+1], IMREAD_GRAYSCALE);
             if(left.empty() || right.empty())
             {
                 ts->printf( cvtest::TS::LOG, "Can not load images %s and %s, testcase %d\n",
@@ -1400,6 +1399,8 @@ void CV_StereoCalibrationTest::run( int )
             imgsize = left.size();
             bool found1 = findChessboardCorners(left, patternSize, imgpt1[i]);
             bool found2 = findChessboardCorners(right, patternSize, imgpt2[i]);
+            cornerSubPix(left, imgpt1[i], Size(5, 5), Size(-1, -1), TermCriteria(TermCriteria::EPS | TermCriteria::MAX_ITER, 30, 0.1));
+            cornerSubPix(right, imgpt2[i], Size(5, 5), Size(-1, -1), TermCriteria(TermCriteria::EPS | TermCriteria::MAX_ITER, 30, 0.1));
             if(!found1 || !found2)
             {
                 ts->printf( cvtest::TS::LOG, "The function could not detect boards (%d x %d) on the images %s and %s, testcase %d\n",
@@ -1431,12 +1432,12 @@ void CV_StereoCalibrationTest::run( int )
         double rmsErrorFromStereoCalib = calibrateStereoCamera(objpt, imgpt1, imgpt2, M1, D1, M2, D2, imgsize, R, T, E, F,
             rotMats1, transVecs1, rmsErrorPerView1, rmsErrorPerView2,
             TermCriteria(TermCriteria::MAX_ITER+TermCriteria::EPS, 30, 1e-6),
-            CV_CALIB_SAME_FOCAL_LENGTH
-            //+ CV_CALIB_FIX_ASPECT_RATIO
-            + CV_CALIB_FIX_PRINCIPAL_POINT
-            + CV_CALIB_ZERO_TANGENT_DIST
-            + CV_CALIB_FIX_K3
-            + CV_CALIB_FIX_K4 + CV_CALIB_FIX_K5 //+ CV_CALIB_FIX_K6
+            CALIB_SAME_FOCAL_LENGTH
+            //+ CALIB_FIX_ASPECT_RATIO
+            + CALIB_FIX_PRINCIPAL_POINT
+            + CALIB_ZERO_TANGENT_DIST
+            + CALIB_FIX_K3
+            + CALIB_FIX_K4 + CALIB_FIX_K5 //+ CALIB_FIX_K6
             );
         /* rmsErrorFromStereoCalib /= nframes*npoints; */
         if (rmsErrorFromStereoCalib > maxReprojErr)
@@ -1850,6 +1851,160 @@ void CV_StereoCalibrationTest_CPP::correct( const Mat& F,
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 
 TEST(Calib3d_CalibrateCamera_CPP, regression) { CV_CameraCalibrationTest_CPP test; test.safe_run(); }
+
+TEST(Calib3d_CalibrateCamera_CPP, nonContinuousPointVectors)
+{
+    const Size imageSize(640, 480);
+    const Mat cameraTruth = Mat(Matx33d(800.0, 0.0, 320.0,
+                                       0.0, 810.0, 240.0,
+                                       0.0, 0.0, 1.0));
+    const Mat distTruth = Mat::zeros(5, 1, CV_64F);
+
+    vector<Point3f> board;
+    for (int y = 0; y < 6; ++y)
+        for (int x = 0; x < 7; ++x)
+            board.push_back(Point3f((x - 3) * 0.04f, (y - 2.5f) * 0.04f, 0.0f));
+
+    const Vec3d rotations[] = {
+        Vec3d(-0.20,  0.10,  0.02), Vec3d( 0.15, -0.12, -0.04),
+        Vec3d(-0.08, -0.18,  0.08), Vec3d( 0.22,  0.05, -0.10),
+        Vec3d(-0.16,  0.20,  0.12), Vec3d( 0.10,  0.16, -0.07)
+    };
+    const Vec3d translations[] = {
+        Vec3d(-0.08, -0.04, 1.10), Vec3d( 0.06, -0.03, 1.25),
+        Vec3d(-0.04,  0.07, 1.35), Vec3d( 0.08,  0.05, 1.20),
+        Vec3d( 0.00, -0.08, 1.40), Vec3d(-0.06,  0.02, 1.15)
+    };
+
+    vector<Mat> objectContinuous, imageContinuous;
+    vector<Mat> objectBacking, imageBacking, objectBackingBefore, imageBackingBefore;
+    vector<Mat> objectRoi, imageRoi;
+    for (size_t i = 0; i < sizeof(rotations) / sizeof(rotations[0]); ++i)
+    {
+        vector<Point2f> projected;
+        projectPoints(board, rotations[i], translations[i], cameraTruth, distTruth, projected);
+
+        objectContinuous.push_back(Mat(board).clone());
+        imageContinuous.push_back(Mat(projected).clone());
+
+        Mat objectStorage((int)board.size(), 2, CV_32FC3, Scalar(-11.0f, -22.0f, -33.0f));
+        Mat imageStorage((int)board.size(), 2, CV_32FC2, Scalar(-44.0f, -55.0f));
+        objectContinuous.back().copyTo(objectStorage.col(0));
+        imageContinuous.back().copyTo(imageStorage.col(0));
+        objectBacking.push_back(objectStorage);
+        imageBacking.push_back(imageStorage);
+        objectBackingBefore.push_back(objectStorage.clone());
+        imageBackingBefore.push_back(imageStorage.clone());
+        objectRoi.push_back(objectStorage.col(0));
+        imageRoi.push_back(imageStorage.col(0));
+
+        ASSERT_TRUE(objectContinuous.back().isContinuous());
+        ASSERT_TRUE(imageContinuous.back().isContinuous());
+        ASSERT_FALSE(objectRoi.back().isContinuous());
+        ASSERT_FALSE(imageRoi.back().isContinuous());
+        ASSERT_EQ(objectContinuous.back().size(), objectRoi.back().size());
+        ASSERT_EQ(imageContinuous.back().size(), imageRoi.back().size());
+        ASSERT_EQ(objectContinuous.back().type(), objectRoi.back().type());
+        ASSERT_EQ(imageContinuous.back().type(), imageRoi.back().type());
+        EXPECT_EQ(0.0, cv::norm(objectContinuous.back(), objectRoi.back(), NORM_INF));
+        EXPECT_EQ(0.0, cv::norm(imageContinuous.back(), imageRoi.back(), NORM_INF));
+    }
+
+    Mat cameraContinuous, distContinuous;
+    const double rmsContinuous = calibrateCamera(objectContinuous, imageContinuous, imageSize,
+                                                  cameraContinuous, distContinuous,
+                                                  noArray(), noArray());
+    EXPECT_LT(rmsContinuous, 1e-4);
+
+    Mat cameraRoi, distRoi;
+    double rmsRoi = -1.0;
+    SCOPED_TRACE(format("continuous RMS: %.12g", rmsContinuous));
+    ASSERT_NO_THROW(rmsRoi = calibrateCamera(objectRoi, imageRoi, imageSize,
+                                              cameraRoi, distRoi, noArray(), noArray()));
+
+    EXPECT_LT(rmsRoi, 1e-4);
+    EXPECT_NEAR(rmsContinuous, rmsRoi, 1e-12);
+    EXPECT_LE(cv::norm(cameraContinuous, cameraRoi, NORM_INF), 2e-9);
+    EXPECT_LE(cv::norm(distContinuous, distRoi, NORM_INF), 2e-9);
+
+    for (size_t i = 0; i < objectBacking.size(); ++i)
+    {
+        EXPECT_EQ(0.0, cv::norm(objectBacking[i], objectBackingBefore[i], NORM_INF));
+        EXPECT_EQ(0.0, cv::norm(imageBacking[i], imageBackingBefore[i], NORM_INF));
+    }
+}
+
+TEST(Calib3d_CalibrateCamera_CPP, deterministic_across_threads)
+{
+    const int nviews = 20;
+    cv::RNG& rng = cv::theRNG();
+    cv::Matx33d cameraMatrix(1000, 0, 640, 0, 1000, 360, 0, 0, 1);
+    cv::Vec<double, 5> distCoeffs(-0.2, 0.1, 0.001, -0.001, 0);
+    std::vector<cv::Point3f> board;
+    for (int y = 0; y < 6; y++)
+        for (int x = 0; x < 9; x++)
+            board.push_back(cv::Point3f(x * 0.03f, y * 0.03f, 0.f));
+
+    std::vector<std::vector<cv::Point3f>> objectPoints(nviews, board);
+    std::vector<std::vector<cv::Point2f>> imagePoints(nviews);
+    for (int i = 0; i < nviews; i++)
+    {
+        cv::Vec3d rvec(rng.uniform(-0.5, 0.5), rng.uniform(-0.5, 0.5), rng.uniform(-0.3, 0.3));
+        cv::Vec3d tvec(rng.uniform(-0.2, 0.0), rng.uniform(-0.15, 0.0), rng.uniform(0.5, 1.0));
+        cv::projectPoints(board, rvec, tvec, cameraMatrix, distCoeffs, imagePoints[i]);
+        for (cv::Point2f& p : imagePoints[i])
+            p += cv::Point2f((float)rng.gaussian(0.2), (float)rng.gaussian(0.2));
+    }
+
+    struct CvNThreadScope
+    {
+        int nprev;
+        CvNThreadScope(int n) { nprev = cv::getNumThreads(); cv::setNumThreads(n); }
+        ~CvNThreadScope() { cv::setNumThreads(nprev); }
+    };
+
+    for (bool releaseObject : {false, true})
+    {
+        const int iFixedPoint = releaseObject ? 8 : -1;
+        cv::Mat reference;
+        for (int threads : {1, 8})
+        {
+            CvNThreadScope threadScope(threads);
+            for (int k = 0; k < 2; k++)
+            {
+                cv::Mat K, D, stdIntr, stdExtr, perViewErr, newObj, stdObj;
+                std::vector<cv::Mat> rvecs, tvecs;
+                cv::calibrateCameraRO(objectPoints, imagePoints, cv::Size(1280, 720), iFixedPoint,
+                                      K, D, rvecs, tvecs, newObj,
+                                      stdIntr, stdExtr, stdObj, perViewErr);
+
+                std::vector<cv::Mat> parts = { K.reshape(1, 1), D.reshape(1, 1),
+                                               stdIntr.reshape(1, 1), stdExtr.reshape(1, 1) };
+                for (int i = 0; i < nviews; i++)
+                {
+                    parts.push_back(rvecs[i].reshape(1, 1));
+                    parts.push_back(tvecs[i].reshape(1, 1));
+                }
+                if (releaseObject)
+                {
+                    cv::Mat obj;
+                    newObj.reshape(1, 1).convertTo(obj, CV_64F);
+                    parts.push_back(obj);
+                    parts.push_back(stdObj.reshape(1, 1));
+                }
+                cv::Mat result;
+                cv::hconcat(parts, result);
+
+                if (reference.empty())
+                    reference = result;
+                else
+                    EXPECT_EQ(0, cv::norm(result, reference, NORM_INF))
+                        << "releaseObject=" << releaseObject << " threads=" << threads << " call=" << k;
+            }
+        }
+    }
+}
+
 TEST(Calib3d_CalibrationMatrixValues_CPP, accuracy) { CV_CalibrationMatrixValuesTest_CPP test; test.safe_run(); }
 TEST(Calib3d_ProjectPoints_CPP, regression) { CV_ProjectPointsTest_CPP test; test.safe_run(); }
 
@@ -2150,32 +2305,108 @@ TEST(Calib3d_StereoCalibrate, regression_11131)
     EXPECT_GE(roi2.area(), 400*300) << roi2;
 }
 
+TEST(Calib3d_StereoCalibrate, regression_23305)
+{
+    const Matx33d M1(
+        850, 0, 640,
+        0, 850, 640,
+        0, 0, 1
+    );
+
+    const Matx34d P1_gold(
+        850, 0, 640, 0,
+        0, 850, 640, 0,
+        0, 0, 1, 0
+    );
+
+    const Matx33d M2(
+        850, 0, 640,
+        0, 850, 640,
+        0, 0, 1
+    );
+
+    const Matx34d P2_gold(
+        850, 0, 640, -2*850, // correcponds to T(-2., 0., 0.)
+        0, 850, 640, 0,
+        0, 0, 1, 0
+    );
+
+    const Matx<double, 5, 1> D1(0, 0, 0, 0, 0);
+    const Matx<double, 5, 1> D2(0, 0, 0, 0, 0);
+
+    const Matx33d R(
+        1., 0., 0.,
+        0., 1., 0.,
+        0., 0., 1.
+    );
+    const Matx31d T(-2., 0., 0.);
+
+    const Size imageSize(1280, 1280);
+
+    Mat R1, R2, P1, P2, Q;
+    Rect roi1, roi2;
+    stereoRectify(M1, D1, M2, D2, imageSize, R, T,
+                  R1, R2, P1, P2, Q,
+                  CALIB_ZERO_DISPARITY, 0, imageSize, &roi1, &roi2);
+
+    EXPECT_EQ(cv::norm(P1, P1_gold), 0.);
+    EXPECT_EQ(cv::norm(P2, P2_gold), 0.);
+}
+
 TEST(Calib3d_Triangulate, accuracy)
 {
     // the testcase from http://code.opencv.org/issues/4334
     {
-    double P1data[] = { 250, 0, 200, 0, 0, 250, 150, 0, 0, 0, 1, 0 };
-    double P2data[] = { 250, 0, 200, -250, 0, 250, 150, 0, 0, 0, 1, 0 };
-    Mat P1(3, 4, CV_64F, P1data), P2(3, 4, CV_64F, P2data);
+        double P1data[] = { 250, 0, 200, 0, 0, 250, 150, 0, 0, 0, 1, 0 };
+        double P2data[] = { 250, 0, 200, -250, 0, 250, 150, 0, 0, 0, 1, 0 };
+        Mat P1(3, 4, CV_64F, P1data), P2(3, 4, CV_64F, P2data);
 
-    float x1data[] = { 200.f, 0.f };
-    float x2data[] = { 170.f, 1.f };
-    float Xdata[] = { 0.f, -5.f, 25/3.f };
-    Mat x1(2, 1, CV_32F, x1data);
-    Mat x2(2, 1, CV_32F, x2data);
-    Mat res0(1, 3, CV_32F, Xdata);
-    Mat res_, res;
+        float x1data[] = { 200.f, 0.f };
+        float x2data[] = { 170.f, 1.f };
+        float Xdata[] = { 0.f, -5.f, 25/3.f };
+        constexpr int num_points = 5;
+        Mat1f res0(num_points, 3);
+        for(int i = 0; i < num_points; ++i) {
+          for(int j = 0; j < 3; ++j) {
+            res0(i, j) = Xdata[j];
+          }
+        }
 
-    triangulatePoints(P1, P2, x1, x2, res_);
-    cv::transpose(res_, res_); // TODO cvtest (transpose doesn't support inplace)
-    convertPointsFromHomogeneous(res_, res);
-    res = res.reshape(1, 1);
 
-    cout << "[1]:" << endl;
-    cout << "\tres0: " << res0 << endl;
-    cout << "\tres: " << res << endl;
 
-    ASSERT_LE(cvtest::norm(res, res0, NORM_INF), 1e-1);
+        Mat res_, res;
+
+
+
+        for(int test : {0, 1}) {
+          if (test == 0) {
+            // 2xN and 1xN 2-channel.
+            Mat1f x1(2, num_points);
+            Mat2f x2(1, num_points);
+            for(int i = 0; i < 2; ++i) {
+              for(int j = 0; j < num_points; ++j) {
+                x1(i, j) = x1data[i];
+                x2(0, j)[i] = x2data[i];
+              }
+            }
+            triangulatePoints(P1, P2, x1, x2, res_);
+          } else {
+            // Array and vector.
+            std::array<cv::Point2f, num_points> x1;
+            x1.fill({x1data[0], x1data[1]});
+            std::vector<cv::Point2f> x2(num_points, {x2data[0], x2data[1]});
+            triangulatePoints(P1, P2, x1, x2, res_);
+          }
+          cv::transpose(res_, res_); // TODO cvtest (transpose doesn't support inplace)
+          convertPointsFromHomogeneous(res_, res);
+          res = res.reshape(1, num_points);
+
+          cout << "[1]:" << endl;
+          cout << "\tres0: " << res0 << endl;
+          cout << "\tres: " << res << endl;
+
+          ASSERT_LE(cvtest::norm(res, res0, NORM_INF), 1e-1);
+        }
     }
 
     // another testcase http://code.opencv.org/issues/3461

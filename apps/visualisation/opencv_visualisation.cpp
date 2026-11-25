@@ -60,6 +60,7 @@ Created by: Puttemans Steven - April 2016
 
 #include <fstream>
 #include <iostream>
+#include <sstream>
 
 using namespace std;
 using namespace cv;
@@ -112,7 +113,7 @@ int main( int argc, const char** argv )
     int timing = 1;
 
     // Value for cols of storing elements
-    int cols_prefered = 5;
+    int cols_preferred = 5;
 
     // Open the XML model
     FileStorage fs;
@@ -154,13 +155,12 @@ int main( int argc, const char** argv )
     vector< vector<int> > stage_features;
     FileNode stages = cascade["stages"];
     FileNodeIterator it_stages = stages.begin(), it_stages_end = stages.end();
-    int idx = 0;
-    for( ; it_stages != it_stages_end; it_stages++, idx++ ){
+    for( ; it_stages != it_stages_end; it_stages++ ){
         vector<int> current_feature_indexes;
         FileNode weak_classifiers = (*it_stages)["weakClassifiers"];
         FileNodeIterator it_weak = weak_classifiers.begin(), it_weak_end = weak_classifiers.end();
         vector<int> values;
-        for(int idy = 0; it_weak != it_weak_end; it_weak++, idy++ ){
+        for( ; it_weak != it_weak_end; it_weak++ ){
             (*it_weak)["internalNodes"] >> values;
             current_feature_indexes.push_back( (int)values[2] );
         }
@@ -191,7 +191,7 @@ int main( int argc, const char** argv )
         FileNode features = cascade["features"];
         vector< vector< rect_data > > feature_data;
         FileNodeIterator it_features = features.begin(), it_features_end = features.end();
-        for(int idf = 0; it_features != it_features_end; it_features++, idf++ ){
+        for( ; it_features != it_features_end; it_features++ ){
             vector< rect_data > current_feature_rectangles;
             FileNode rectangles = (*it_features)["rects"];
             int nrects = (int)rectangles.size();
@@ -217,7 +217,7 @@ int main( int argc, const char** argv )
         for(int sid = 0; sid < (int)stage_features.size(); sid ++){
             if(draw_planes){
                 int features_nmbr = (int)stage_features[sid].size();
-                int cols = cols_prefered;
+                int cols = cols_preferred;
                 int rows = features_nmbr / cols;
                 if( (features_nmbr % cols) > 0){
                     rows++;
@@ -256,7 +256,7 @@ int main( int argc, const char** argv )
                 result_video.write(temp_window);
                 // Copy the feature image if needed
                 if(draw_planes){
-                    single_feature.copyTo(image_plane(Rect(0 + (fid%cols_prefered)*single_feature.cols, 0 + (fid/cols_prefered) * single_feature.rows, single_feature.cols, single_feature.rows)));
+                    single_feature.copyTo(image_plane(Rect(0 + (fid%cols_preferred)*single_feature.cols, 0 + (fid/cols_preferred) * single_feature.rows, single_feature.cols, single_feature.rows)));
                 }
                 putText(temp_metadata, meta1.str(), Point(15,15), FONT_HERSHEY_SIMPLEX, 0.5, Scalar(255));
                 putText(temp_metadata, meta2.str(), Point(15,40), FONT_HERSHEY_SIMPLEX, 0.5, Scalar(255));
@@ -277,7 +277,7 @@ int main( int argc, const char** argv )
         FileNode features = cascade["features"];
         vector<Rect> feature_data;
         FileNodeIterator it_features = features.begin(), it_features_end = features.end();
-        for(int idf = 0; it_features != it_features_end; it_features++, idf++ ){
+        for( ; it_features != it_features_end; it_features++ ){
             FileNode rectangle = (*it_features)["rect"];
             Rect current_feature ((int)rectangle[0], (int)rectangle[1], (int)rectangle[2], (int)rectangle[3]);
             feature_data.push_back(current_feature);
@@ -290,7 +290,7 @@ int main( int argc, const char** argv )
         for(int sid = 0; sid < (int)stage_features.size(); sid ++){
             if(draw_planes){
                 int features_nmbr = (int)stage_features[sid].size();
-                int cols = cols_prefered;
+                int cols = cols_preferred;
                 int rows = features_nmbr / cols;
                 if( (features_nmbr % cols) > 0){
                     rows++;
@@ -352,7 +352,7 @@ int main( int argc, const char** argv )
                     // Bottom right
                     rectangle(single_feature, Rect(resized_inner.x + 2*resized_inner.width, resized_inner.y + 2*resized_inner.height, resized_inner.width, resized_inner.height), Scalar(255), 1);
 
-                    single_feature.copyTo(image_plane(Rect(0 + (fid%cols_prefered)*single_feature.cols, 0 + (fid/cols_prefered) * single_feature.rows, single_feature.cols, single_feature.rows)));
+                    single_feature.copyTo(image_plane(Rect(0 + (fid%cols_preferred)*single_feature.cols, 0 + (fid/cols_preferred) * single_feature.rows, single_feature.cols, single_feature.rows)));
                 }
 
                 putText(temp_metadata, meta1.str(), Point(15,15), FONT_HERSHEY_SIMPLEX, 0.5, Scalar(255));
