@@ -39,6 +39,12 @@ template<> struct ColorChannel<float>
     static inline float half() { return 0.5f; }
 };
 
+// in-place swap; works for sizeless scalable vector types, where std::swap may not compile
+template<typename _Tp> static inline void v_swap(_Tp& a, _Tp& b)
+{
+    _Tp t = a; a = b; b = t;
+}
+
 /*template<> struct ColorChannel<double>
 {
     typedef double worktype_f;
@@ -76,7 +82,7 @@ struct Set<i0, -1, -1>
 
 enum SizePolicy
 {
-    TO_YUV, FROM_YUV, NONE
+    TO_YUV, FROM_YUV, FROM_UYVY, TO_UYVY, NONE
 };
 
 template< typename VScn, typename VDcn, typename VDepth, SizePolicy sizePolicy = NONE >
@@ -89,8 +95,8 @@ struct CvtHelper
         int stype = _src.type();
         scn = CV_MAT_CN(stype), depth = CV_MAT_DEPTH(stype);
 
-        CV_Check(scn, VScn::contains(scn), "Invalid number of channels in input image");
-        CV_Check(dcn, VDcn::contains(dcn), "Invalid number of channels in output image");
+        CV_CheckChannels(scn, VScn::contains(scn), "Invalid number of channels in input image");
+        CV_CheckChannels(dcn, VDcn::contains(dcn), "Invalid number of channels in output image");
         CV_CheckDepth(depth, VDepth::contains(depth), "Unsupported depth of input image");
 
         if (_src.getObj() == _dst.getObj()) // inplace processing (#6653)
@@ -107,6 +113,11 @@ struct CvtHelper
         case FROM_YUV:
             CV_Assert( sz.width % 2 == 0 && sz.height % 3 == 0);
             dstSz = Size(sz.width, sz.height * 2 / 3);
+            break;
+        case FROM_UYVY:
+        case TO_UYVY:
+            CV_Assert( sz.width % 2 == 0);
+            dstSz = sz;
             break;
         case NONE:
         default:
@@ -166,6 +177,19 @@ void CvtColorLoop(const uchar * src_data, size_t src_step, uchar * dst_data, siz
     parallel_for_(Range(0, height),
                   CvtColorLoop_Invoker<Cvt>(src_data, src_step, dst_data, dst_step, width, cvt),
                   (width * height) / static_cast<double>(1<<16));
+}
+
+// run CvtColorLoop for CV_8U/CV_16U/CV_32F, building the per-depth functor via make(<typed tag>)
+template <typename MakeCvt> static inline
+void CvtColorLoopDepth(const uchar * src_data, size_t src_step, uchar * dst_data, size_t dst_step,
+                       int width, int height, int depth, const MakeCvt& make)
+{
+    if( depth == CV_8U )
+        CvtColorLoop(src_data, src_step, dst_data, dst_step, width, height, make(uchar(0)));
+    else if( depth == CV_16U )
+        CvtColorLoop(src_data, src_step, dst_data, dst_step, width, height, make(ushort(0)));
+    else
+        CvtColorLoop(src_data, src_step, dst_data, dst_step, width, height, make(float(0)));
 }
 
 } //namespace

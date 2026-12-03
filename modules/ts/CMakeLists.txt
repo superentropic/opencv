@@ -22,6 +22,10 @@ ocv_glob_module_sources()
 ocv_module_include_directories()
 ocv_create_module()
 
+if(CV_CLANG_CL AND AARCH64)
+  set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/src/ts_gtest.cpp" PROPERTIES COMPILE_OPTIONS "/O1")
+endif()
+
 # generate config file
 set(OPENCV_TESTS_CONFIG_FILE "${CMAKE_BINARY_DIR}/opencv_tests_config.hpp")
 set(OPENCV_TESTS_CONFIG_STR "")
@@ -46,4 +50,12 @@ if(OPENCV_DISABLE_THREAD_SUPPORT)
   # This is required to disable threads in the ts module, as
   # described in `ts_gtest.h`.
   ocv_target_compile_definitions(${the_module} PUBLIC GTEST_HAS_PTHREAD=0)
+endif()
+
+if(CMAKE_SYSTEM_NAME STREQUAL "QNX")
+  include(CheckLibraryExists)
+  CHECK_LIBRARY_EXISTS(regex regexec "" HAVE_REGEX_LIBRARY)
+  if(HAVE_REGEX_LIBRARY)
+    ocv_target_link_libraries(${the_module} PUBLIC regex)
+  endif()
 endif()

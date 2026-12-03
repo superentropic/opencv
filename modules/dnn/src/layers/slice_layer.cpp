@@ -69,10 +69,12 @@ Range normalizeRange(const Range& input_range, int n)
 {
     Range range = input_range;
 
-    range.start = std::min(std::max(range.start, -n), n - 1);
-    if (range.start < 0)
-    {
-        range.start += n;
+    if (range.start != n){
+        range.start = std::min(std::max(range.start, -n), n - 1);
+        if (range.start < 0)
+        {
+            range.start += n;
+        }
     }
 
     range.end = std::min(std::max(range.end, -n), n);
@@ -85,7 +87,7 @@ Range normalizeRange(const Range& input_range, int n)
 }
 
 // TODO: support cv::Range with steps and negative steps to get rid of this transformation
-void tranformForNegSteps(const MatShape& inpShape, std::vector<std::vector<Range> >& sliceRanges, std::vector<std::vector<int> >& sliceSteps)
+void transformForNegSteps(const MatShape& inpShape, std::vector<std::vector<Range> >& sliceRanges, std::vector<std::vector<int> >& sliceSteps)
 {
     // in case of negative steps,
     // x of shape [5, 10], x[5:0:-1, 10:1:-3] <=> np.flip(x[1:5:1, 2:10:3], aixs=(0, 1))
@@ -189,7 +191,7 @@ public:
                     CV_Assert(step != 0);
                     if (step < 0)
                         neg_step_dims.push_back(i);
-                    if (std::abs(step) > 1)
+                    if (std::abs(step) > 1 || step < 0)
                         hasSteps = true;
                     sliceSteps[0][i] = step;
                 }
@@ -226,7 +228,7 @@ public:
     {
 #ifdef HAVE_INF_ENGINE
         if (backendId == DNN_BACKEND_INFERENCE_ENGINE_NGRAPH)
-            return sliceRanges.size() == 1 && !hasSteps && neg_step_dims.empty();
+            return sliceRanges.size() == 1 && neg_step_dims.empty();
 #endif
 #ifdef HAVE_CUDA
         if (backendId == DNN_BACKEND_CUDA)
@@ -234,6 +236,8 @@ public:
 #endif
         return backendId == DNN_BACKEND_OPENCV || backendId == DNN_BACKEND_CANN;
     }
+
+    bool isDataShuffling() const CV_OVERRIDE { return true; }
 
     bool getMemoryShapes(const std::vector<MatShape> &inputs,
                             const int requiredOutputs,
@@ -246,7 +250,7 @@ public:
         std::vector<std::vector<int> > sliceSteps_ = sliceSteps;
         std::vector<std::vector<cv::Range> > sliceRanges_ = sliceRanges;
         if (hasSteps && !neg_step_dims.empty())
-            tranformForNegSteps(inpShape, sliceRanges_, sliceSteps_);
+            transformForNegSteps(inpShape, sliceRanges_, sliceSteps_);
 
         int axis_rw = axis;
         std::vector<std::vector<cv::Range> > sliceRanges_rw = finalizeSliceRange(inpShape, axis_rw, sliceRanges_);
@@ -278,6 +282,25 @@ public:
         return false;
     }
 
+    void getTypes(const std::vector<MatType>& inputs,
+        const int requiredOutputs,
+        const int requiredInternals,
+        std::vector<MatType>& outputs,
+        std::vector<MatType>& internals) const CV_OVERRIDE
+    {
+        CV_CheckEQ(inputs.size(), (size_t)1, "");
+        for (auto input : inputs)
+        {
+            if (preferableTarget == DNN_TARGET_OPENCL_FP16)
+                CV_CheckType(input, input == CV_16F || input == CV_8S || input == CV_8U || input == CV_32S || input == CV_64S || input == CV_Bool, "");
+            else
+                CV_CheckType(input, input == CV_32F || input == CV_8S || input == CV_8U || input == CV_32S || input == CV_64S || input == CV_Bool, "");
+        }
+
+        outputs.assign(requiredOutputs, inputs[0]);
+    }
+
+
     bool updateMemoryShapes(const std::vector<MatShape> &inputs) CV_OVERRIDE
     {
         shapesInitialized = true;
@@ -298,7 +321,7 @@ public:
         MatShape inpShape = shape(inputs[0]);
 
         if (hasSteps && !neg_step_dims.empty())
-            tranformForNegSteps(inpShape, sliceRanges, sliceSteps);
+            transformForNegSteps(inpShape, sliceRanges, sliceSteps);
 
         finalSliceRanges = finalizeSliceRange(shape(inputs[0]), axis, sliceRanges);
 
@@ -596,12 +619,12 @@ public:
         CV_TRACE_FUNCTION();
         CV_TRACE_ARG_VALUE(name, "name", name.c_str());
 
-        CV_OCL_RUN(IS_DNN_OPENCL_TARGET(preferableTarget),
-                   forward_ocl(inputs_arr, outputs_arr, internals_arr))
-
         std::vector<Mat> inputs, outputs;
         inputs_arr.getMatVector(inputs);
         outputs_arr.getMatVector(outputs);
+
+        CV_OCL_RUN(IS_DNN_OPENCL_TARGET(preferableTarget),
+                   forward_ocl(inputs_arr, outputs_arr, internals_arr))
 
         const Mat& inpMat = inputs[0];
         CV_Assert(outputs.size() == finalSliceRanges.size());
@@ -610,42 +633,96 @@ public:
         {
             for (size_t i = 0; i < outputs.size(); i++)
             {
-                inpMat(finalSliceRanges[i]).copyTo(outputs[i]);
+                if (finalSliceRanges[i][0].start != finalSliceRanges[i][0].end){
+                    inpMat(finalSliceRanges[i]).copyTo(outputs[i]);
+                }
             }
         }
-        else
+        if (hasSteps)
         {
-            int dimsNum = inpMat.dims;
+            if (inpMat.depth() == CV_32S) run_parallel<int32_t>(inpMat, outputs);
+            else if (inpMat.depth() == CV_64S) run_parallel<int64_t>(inpMat, outputs);
+            else if (inpMat.depth() == CV_16F) run_parallel<int16_t>(inpMat, outputs);
+            else if (inpMat.depth() == CV_8S) run_parallel<int8_t>(inpMat, outputs);
+            else if (inpMat.depth() == CV_8U) run_parallel<uint8_t>(inpMat, outputs);
+            else if (inpMat.depth() == CV_Bool) run_parallel<uint8_t>(inpMat, outputs);
+            else run_parallel<float>(inpMat, outputs);
 
             for (size_t i = 0; i < outputs.size(); i++)
-            {
-                std::vector<int> inpIdx(dimsNum, 0);
-                std::vector<int> outIdx(dimsNum, 0);
-                if (inpMat.type() == CV_16S)
-                    getSliceRecursive<int16_t>(inpMat, inpIdx, finalSliceRanges[i], sliceSteps[i], 0, dimsNum, outputs[i], outIdx);
-                else if (inpMat.type() == CV_8S)
-                    getSliceRecursive<int8_t>(inpMat, inpIdx, finalSliceRanges[i], sliceSteps[i], 0, dimsNum, outputs[i], outIdx);
-                else
-                    getSliceRecursive<float>(inpMat, inpIdx, finalSliceRanges[i], sliceSteps[i], 0, dimsNum, outputs[i], outIdx);
-                // flip for negative steps
                 flip(outputs[i]);
-            }
         }
     }
 
 #ifdef HAVE_CANN
-    virtual Ptr<BackendNode> initCann(const std::vector<Ptr<BackendWrapper> > &inputsWrapper, const int index, const std::vector<Ptr<BackendNode> >& nodes) CV_OVERRIDE
+    virtual Ptr<BackendNode> initCann(const std::vector<Ptr<BackendWrapper> > &inputs,
+                                      const std::vector<Ptr<BackendWrapper> > &outputs,
+                                      const std::vector<Ptr<BackendNode> >& nodes) CV_OVERRIDE
     {
-        CV_Assert(sliceRanges.size() == 1);
-        CV_Assert(sliceSteps.size() == 1);
-        CV_Assert(sliceRanges[0].size() == sliceSteps[0].size());
+        bool isSplit = sliceRanges.size() > 1;
+        auto x = inputs[0].dynamicCast<CannBackendWrapper>();
 
-        auto x = inputsWrapper[0].dynamicCast<CannBackendWrapper>();
+        if (isSplit)
+        {
+            // create operator
+            auto op = std::make_shared<ge::op::SplitV>(name);
+
+            // set attr
+            int n_split = static_cast<int>(outputs.size());
+            op->set_attr_num_split(n_split);
+
+            // set inputs
+            // set inputs : x
+            auto op_x = nodes[0].dynamicCast<CannBackendNode>()->getOp();
+            op->set_input_x_by_name(*op_x, x->name.c_str());
+            auto desc_x = x->getTensorDesc();
+            op->update_input_desc_x(*desc_x);
+            // set inputs : size_splits
+            std::vector<int> size_splits(n_split);
+            int cnt_split = 0;
+            for (size_t i = 0; i < sliceRanges.size() - 1; ++i)
+            {
+                auto target_range = sliceRanges[i].back();
+                size_splits[i] = target_range.end - target_range.start;
+                cnt_split += size_splits[i];
+            }
+            auto shape_x = desc_x->GetShape().GetDims();
+            CV_CheckGT(shape_x[axis], cnt_split, "DNN/CANN: invalid splits");
+            size_splits[n_split - 1] = shape_x[axis] - cnt_split;
+            std::vector<int> shape_size_splits{(int)size_splits.size()};
+            Mat size_splits_mat(shape_size_splits, CV_32S, size_splits.data());
+            auto op_const_size_splits = std::make_shared<CannConstOp>(size_splits_mat.data, size_splits_mat.type(), shape_size_splits, cv::format("%s_size_splits", name.c_str()));
+            op->set_input_size_splits(*(op_const_size_splits->getOp()));
+            op->update_input_desc_size_splits(*(op_const_size_splits->getTensorDesc()));
+            // set inputs : split_dim
+            Mat split_dim_mat(1, 1, CV_32S, Scalar(axis));
+            std::vector<int> split_dim_shape{1};
+            auto op_const_split_dim = std::make_shared<CannConstOp>(split_dim_mat.data, split_dim_mat.type(), split_dim_shape, cv::format("%s_split_dim", name.c_str()));
+            op->set_input_split_dim(*(op_const_split_dim->getOp()));
+            op->update_input_desc_split_dim(*(op_const_split_dim->getTensorDesc()));
+
+            // set outputs
+            op->create_dynamic_output_y(n_split);
+            for (uint32_t i = 0; i < n_split; ++i)
+            {
+                auto desc_output_y_i = std::make_shared<ge::TensorDesc>(ge::Shape(), ge::FORMAT_NCHW, ge::DT_FLOAT);
+                op->update_dynamic_output_desc_y(i, *desc_output_y_i);
+            }
+
+            return Ptr<BackendNode>(new CannBackendNode(op));
+        }
+
+        // ONNX-Slice
+        CV_CheckEQ(sliceRanges.size(), (size_t)1, "");
+        if (hasSteps)
+        {
+            CV_CheckEQ(sliceSteps.size(), (size_t)1, "DNN/CANN/Slice: no support to multiple slices");
+            CV_CheckEQ(sliceRanges[0].size(), sliceSteps[0].size(), "DNN/CANN/Slice: number of slice ranges does not match number of slice steps");
+        }
+
         const int dims = x->host->dims;
 
         // create operator
-        std::string op_name = cv::format("slice_%d", index);
-        auto op = std::make_shared<ge::op::StridedSliceV2>(op_name);
+        auto op = std::make_shared<ge::op::StridedSliceV2>(name);
 
         // retrieve begins, ends, axes and steps
         std::vector<int> begins, ends, axes, steps;
@@ -654,34 +731,37 @@ public:
             begins.push_back(sliceRanges[0][i].start);
             ends.push_back(sliceRanges[0][i].end);
             axes.push_back(i);
-            steps.push_back(sliceSteps[0][i]);
+            if (hasSteps)
+                steps.push_back(sliceSteps[0][i]);
+            else
+                steps.push_back(1); // put 1 by default
         }
         std::vector<int> shape_{dims};
 
         // set inputs
         // set inputs : x
         auto op_x = nodes[0].dynamicCast<CannBackendNode>()->getOp();
-        op->set_input_x_by_name(*op_x, "y");
+        op->set_input_x_by_name(*op_x, x->name.c_str());
         auto x_desc = x->getTensorDesc();
         op->update_input_desc_x(*x_desc);
         // set inputs : begin
         Mat begin_mat(shape_, CV_32S, &begins[0]);
-        auto op_const_begin = std::make_shared<CannConstOp>(begin_mat.data, begin_mat.type(), shape_, cv::format("%s_begin", op_name.c_str()));
+        auto op_const_begin = std::make_shared<CannConstOp>(begin_mat.data, begin_mat.type(), shape_, cv::format("%s_begin", name.c_str()));
         op->set_input_begin(*(op_const_begin->getOp()));
         op->update_input_desc_begin(*(op_const_begin->getTensorDesc()));
         // set inputs : end
         Mat end_mat(shape_, CV_32S, &ends[0]);
-        auto op_const_end = std::make_shared<CannConstOp>(end_mat.data, end_mat.type(), shape_, cv::format("%s_end", op_name.c_str()));
+        auto op_const_end = std::make_shared<CannConstOp>(end_mat.data, end_mat.type(), shape_, cv::format("%s_end", name.c_str()));
         op->set_input_end(*(op_const_end->getOp()));
         op->update_input_desc_end(*(op_const_end->getTensorDesc()));
         // set inputs : axes
         Mat axes_mat(shape_, CV_32S, &axes[0]);
-        auto op_const_axes = std::make_shared<CannConstOp>(axes_mat.data, axes_mat.type(), shape_, cv::format("%s_axes", op_name.c_str()));
+        auto op_const_axes = std::make_shared<CannConstOp>(axes_mat.data, axes_mat.type(), shape_, cv::format("%s_axes", name.c_str()));
         op->set_input_axes(*(op_const_axes->getOp()));
         op->update_input_desc_axes(*(op_const_axes->getTensorDesc()));
         // set inputs : strides
         Mat strides_mat(shape_, CV_32S, &steps[0]);
-        auto op_const_strides = std::make_shared<CannConstOp>(strides_mat.data, strides_mat.type(), shape_, cv::format("%s_strides", op_name.c_str()));
+        auto op_const_strides = std::make_shared<CannConstOp>(strides_mat.data, strides_mat.type(), shape_, cv::format("%s_strides", name.c_str()));
         op->set_input_strides(*(op_const_strides->getOp()));
         op->update_input_desc_strides(*(op_const_strides->getTensorDesc()));
 
@@ -699,23 +779,27 @@ public:
     {
         CV_Assert_N(nodes.size() <= 2);
         auto& ieInpNode = nodes[0].dynamicCast<InfEngineNgraphNode>()->node;
-        CV_Assert(finalSliceRanges[0].size() == ieInpNode->get_shape().size());
+        CV_Assert(finalSliceRanges[0].size() == ieInpNode.get_shape().size());
 
-        std::vector<int64_t> offsets, dims;
+        std::vector<int64_t> offsets, dims, steps;
         for (int i = 0; i < finalSliceRanges[0].size(); ++i)
         {
             offsets.push_back(finalSliceRanges[0][i].start);
             dims.push_back(finalSliceRanges[0][i].end);
         }
+        if (hasSteps)
+            steps = std::vector<int64_t>(sliceSteps[0].begin(), sliceSteps[0].end());
+        else
+            steps = std::vector<int64_t>((int64_t)dims.size(), 1);
 
-        auto lower_bounds = std::make_shared<ngraph::op::Constant>(ngraph::element::i64,
-                                             ngraph::Shape{offsets.size()}, offsets.data());
-        auto upper_bounds = std::make_shared<ngraph::op::Constant>(ngraph::element::i64,
-                                             ngraph::Shape{dims.size()}, dims.data());
-        auto strides = std::make_shared<ngraph::op::Constant>(ngraph::element::i64,
-                                        ngraph::Shape{dims.size()}, std::vector<int64_t>((int64_t)dims.size(), 1));
+        auto lower_bounds = std::make_shared<ov::op::v0::Constant>(ov::element::i64,
+                                             ov::Shape{offsets.size()}, offsets.data());
+        auto upper_bounds = std::make_shared<ov::op::v0::Constant>(ov::element::i64,
+                                             ov::Shape{dims.size()}, dims.data());
+        auto strides = std::make_shared<ov::op::v0::Constant>(ov::element::i64,
+                                        ov::Shape{dims.size()}, steps);
 
-        auto slice = std::make_shared<ngraph::op::v1::StridedSlice>(ieInpNode,
+        auto slice = std::make_shared<ov::op::v1::StridedSlice>(ieInpNode,
                                       lower_bounds, upper_bounds, strides, std::vector<int64_t>{}, std::vector<int64_t>{});
 
         return Ptr<BackendNode>(new InfEngineNgraphNode(slice));
@@ -740,47 +824,150 @@ public:
                 offsets_i.push_back(range.start);
             offsets.push_back(std::move(offsets_i));
         }
-
-        return make_cuda_node<cuda4dnn::SliceOp>(preferableTarget, std::move(context->stream), std::move(offsets));
+        if (inputs[0]->getHostMatDepth() == CV_Bool)
+            return make_cuda_node_bool<cuda4dnn::SliceOp>(std::move(context->stream), std::move(offsets));
+        else
+            return make_cuda_node_with_type<cuda4dnn::SliceOp>(preferableTarget, inputs[0]->getHostMatDepth(), std::move(context->stream), std::move(offsets));
     }
 #endif
 
-    virtual bool tryQuantize(const std::vector<std::vector<float> > &scales,
-                             const std::vector<std::vector<int> > &zeropoints, LayerParams& params) CV_OVERRIDE
-    {
-        const int numOutputs = scales[1].size();
-        for (int i = 0; i < numOutputs; i++)
-        {
-            if (scales[1][i] != scales[0][0])
-             return false;
-        }
-        return true;
-    }
-
 private:
     template <typename T>
-    void getSliceRecursive(const Mat &inpMat, std::vector<int> &inpIdx,
-                           const std::vector<Range> &sliceRanges,
-                           const std::vector<int> &sliceSteps, int dim, int dimsNum,
-                           Mat &outputs, std::vector<int> &outIdx)
+    class ParallelSlice : public cv::ParallelLoopBody
     {
-        int begin = sliceRanges[dim].start;
-        int end = sliceRanges[dim].end;
-        int step = !sliceSteps.empty() ? sliceSteps[dim] : 1;
-
-        // TODO optimization is required (for 2D tail case at least)
-        for (int k = begin, j = 0; k < end; k += step, j++)
+    public:
+        ParallelSlice(const Mat& inp, Mat& out,
+                      const std::vector<Range>& ranges,
+                      const std::vector<int>& steps)
+            : inp_(inp), out_(out), ranges_(ranges), steps_(steps)
         {
-            inpIdx[dim] = k;
-            outIdx[dim] = j;
+            dims_ = inp.dims;
+            es_ = inp.elemSize();
 
-            if (dim + 1 < dimsNum)
-                getSliceRecursive<T>(inpMat, inpIdx, sliceRanges, sliceSteps, dim + 1, dimsNum, outputs, outIdx);
-            else
-                outputs.at<T>(outIdx.data()) = inpMat.at<T>(inpIdx.data());
+            inp_strides_.resize(dims_);
+            out_strides_.resize(dims_);
+            for(int i=0; i<dims_; ++i) {
+                inp_strides_[i] = inp.step.p[i];
+                out_strides_[i] = out.step.p[i];
+            }
+        }
+
+        void operator()(const Range& range) const CV_OVERRIDE
+        {
+            int b = ranges_[0].start;
+            int s = steps_[0];
+
+            const uchar* src_base = inp_.ptr();
+            uchar* dst_base = out_.ptr();
+
+            for (int i = range.start; i < range.end; ++i)
+            {
+                int k = b + i * s;
+                size_t src_offset = k * inp_strides_[0];
+                size_t dst_offset = i * out_strides_[0];
+                if (dims_ == 1)
+                    std::memcpy(dst_base + dst_offset, src_base + src_offset, es_);
+                else
+                    recursive_copy(1, src_base + src_offset, dst_base + dst_offset);
+            }
+        }
+
+        void recursive_copy(int dim, const uchar* src_ptr, uchar* dst_ptr) const
+        {
+            if (dim >= dims_) return;
+
+            int begin = ranges_[dim].start;
+            int end = ranges_[dim].end;
+            int step = steps_[dim];
+
+            if (dim == dims_ - 1)
+            {
+                if (step == 1)
+                {
+                    size_t count = end - begin;
+                    std::memcpy(dst_ptr, src_ptr + begin * inp_strides_[dim], count * es_);
+                }
+                else
+                {
+                    const uchar* s_ptr = src_ptr + begin * inp_strides_[dim];
+                    uchar* d_ptr = dst_ptr;
+                    size_t s_stride = step * inp_strides_[dim];
+                    size_t d_stride = out_strides_[dim];
+
+                    for (int k = begin; k < end; k += step)
+                    {
+                        *(T*)d_ptr = *(const T*)s_ptr;
+                        s_ptr += s_stride;
+                        d_ptr += d_stride;
+                    }
+                }
+                return;
+            }
+
+            if (step == 1 && is_fully_contiguous(dim))
+            {
+               size_t count = end - begin;
+               size_t bytes = count * inp_strides_[dim];
+               std::memcpy(dst_ptr, src_ptr + begin * inp_strides_[dim], bytes);
+               return;
+            }
+
+            size_t src_stride = step * inp_strides_[dim];
+            size_t dst_stride = out_strides_[dim];
+
+            const uchar* s_ptr = src_ptr + begin * inp_strides_[dim];
+            uchar* d_ptr = dst_ptr;
+
+            for (int k = begin; k < end; k += step)
+            {
+                recursive_copy(dim + 1, s_ptr, d_ptr);
+                s_ptr += src_stride;
+                d_ptr += dst_stride;
+            }
+        }
+
+        bool is_fully_contiguous(int dim) const
+        {
+            size_t expected_step = es_;
+            for (int d = dims_ - 1; d >= dim; --d)
+            {
+                 if (inp_.step[d] != expected_step) return false;
+                 if (d > dim) {
+                     if (steps_[d] != 1) return false;
+                     if (ranges_[d].start != 0 || ranges_[d].end != inp_.size[d]) return false;
+                     expected_step *= inp_.size[d];
+                 }
+            }
+            return true;
+        }
+
+    private:
+        const Mat& inp_;
+        Mat& out_;
+        const std::vector<Range>& ranges_;
+        const std::vector<int>& steps_;
+        int dims_;
+        size_t es_;
+        std::vector<size_t> inp_strides_;
+        std::vector<size_t> out_strides_;
+    };
+
+    template <typename T>
+    void run_parallel(const Mat& inp, std::vector<Mat>& outputs)
+    {
+        int dimsNum = inp.dims;
+        for(size_t i=0; i<outputs.size(); ++i) {
+             std::vector<int> steps;
+             if (!sliceSteps.empty() && i < sliceSteps.size() && !sliceSteps[i].empty())
+                 steps = sliceSteps[i];
+             else
+                 steps.assign(dimsNum, 1);
+
+             ParallelSlice<T> body(inp, outputs[i], finalSliceRanges[i], steps);
+             int dim0_size = outputs[i].size[0];
+             parallel_for_(Range(0, dim0_size), body);
         }
     }
-
     void flip(Mat& output) // break if 1d tensor?
     {
         for (int i = 0; i < neg_step_dims.size(); ++i)
@@ -826,6 +1013,24 @@ public:
         }
         outputs.resize(1, dstShape);
         return false;
+    }
+
+    void getTypes(const std::vector<MatType>& inputs,
+        const int requiredOutputs,
+        const int requiredInternals,
+        std::vector<MatType>& outputs,
+        std::vector<MatType>& internals) const CV_OVERRIDE
+    {
+        CV_CheckEQ(inputs.size(), (size_t)2, "");
+        for (auto input : inputs)
+        {
+            if (preferableTarget == DNN_TARGET_OPENCL_FP16)
+                CV_CheckType(input, input == CV_16F || input == CV_8S || input == CV_8U || input == CV_32S || input == CV_64S || input == CV_Bool, "");
+            else
+                CV_CheckType(input, input == CV_32F || input == CV_8S || input == CV_8U || input == CV_32S || input == CV_64S || input == CV_Bool, "");
+        }
+
+        outputs.assign(requiredOutputs, inputs[0]);
     }
 
     void finalize(InputArrayOfArrays inputs_arr, OutputArrayOfArrays) CV_OVERRIDE

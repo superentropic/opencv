@@ -41,7 +41,7 @@ T sizeCal(const T& w, const T& h)
 {
     T pad = (w + h) * T(0.5);
     T sz2 = (w + pad) * (h + pad);
-    return sqrt(sz2);
+    return std::sqrt(sz2);
 }
 
 template <>
@@ -58,30 +58,37 @@ class TrackerDaSiamRPNImpl : public TrackerDaSiamRPN
 {
 public:
     TrackerDaSiamRPNImpl(const TrackerDaSiamRPN::Params& parameters)
-        : params(parameters)
     {
-
-        siamRPN = dnn::readNet(params.model);
-        siamKernelCL1 = dnn::readNet(params.kernel_cls1);
-        siamKernelR1 = dnn::readNet(params.kernel_r1);
+        siamRPN = dnn::readNet(parameters.model);
+        siamKernelCL1 = dnn::readNet(parameters.kernel_cls1);
+        siamKernelR1 = dnn::readNet(parameters.kernel_r1);
 
         CV_Assert(!siamRPN.empty());
         CV_Assert(!siamKernelCL1.empty());
         CV_Assert(!siamKernelR1.empty());
 
-        siamRPN.setPreferableBackend(params.backend);
-        siamRPN.setPreferableTarget(params.target);
-        siamKernelR1.setPreferableBackend(params.backend);
-        siamKernelR1.setPreferableTarget(params.target);
-        siamKernelCL1.setPreferableBackend(params.backend);
-        siamKernelCL1.setPreferableTarget(params.target);
+        siamRPN.setPreferableBackend(parameters.backend);
+        siamRPN.setPreferableTarget(parameters.target);
+        siamKernelR1.setPreferableBackend(parameters.backend);
+        siamKernelR1.setPreferableTarget(parameters.target);
+        siamKernelCL1.setPreferableBackend(parameters.backend);
+        siamKernelCL1.setPreferableTarget(parameters.target);
+    }
+
+    TrackerDaSiamRPNImpl(const dnn::Net& siam_rpn, const dnn::Net& kernel_cls1, const dnn::Net& kernel_r1)
+    {
+        CV_Assert(!siam_rpn.empty());
+        CV_Assert(!kernel_cls1.empty());
+        CV_Assert(!kernel_r1.empty());
+
+        siamRPN = siam_rpn;
+        siamKernelCL1 = kernel_cls1;
+        siamKernelR1 = kernel_r1;
     }
 
     void init(InputArray image, const Rect& boundingBox) CV_OVERRIDE;
     bool update(InputArray image, Rect& boundingBox) CV_OVERRIDE;
     float getTrackingScore() CV_OVERRIDE;
-
-    TrackerDaSiamRPN::Params params;
 
 protected:
     dnn::Net siamRPN, siamKernelR1, siamKernelCL1;
@@ -152,7 +159,7 @@ void TrackerDaSiamRPNImpl::trackerInit(Mat img)
     trackState.avgChans = mean(img);
     float wc = targetBox.width + trackState.contextAmount * (targetBox.width + targetBox.height);
     float hc = targetBox.height + trackState.contextAmount * (targetBox.width + targetBox.height);
-    float sz = (float)cvRound(sqrt(wc * hc));
+    float sz = (float)cvRound(std::sqrt(wc * hc));
 
     Mat zCrop = getSubwindow(img, targetBox, sz, trackState.avgChans);
     Mat blob;
@@ -169,8 +176,8 @@ void TrackerDaSiamRPNImpl::trackerInit(Mat img)
     Mat r1 = siamKernelR1.forward();
     std::vector<int> r1_shape = { 20, 256, 4, 4 }, cls1_shape = { 10, 256, 4, 4 };
 
-    siamRPN.setParam(siamRPN.getLayerId("onnx_node_output_0!65"), 0, r1.reshape(0, r1_shape));
-    siamRPN.setParam(siamRPN.getLayerId("onnx_node_output_0!68"), 0, cls1.reshape(0, cls1_shape));
+    siamRPN.setParam("onnx_node_output_0!65", 0, r1.reshape(0, r1_shape));
+    siamRPN.setParam("onnx_node_output_0!68", 0, cls1.reshape(0, cls1_shape));
 }
 
 bool TrackerDaSiamRPNImpl::update(InputArray image, Rect& boundingBox)
@@ -193,7 +200,7 @@ void TrackerDaSiamRPNImpl::trackerEval(Mat img)
     float wc = targetBox.height + trackState.contextAmount * (targetBox.width + targetBox.height);
     float hc = targetBox.width + trackState.contextAmount * (targetBox.width + targetBox.height);
 
-    float sz = sqrt(wc * hc);
+    float sz = std::sqrt(wc * hc);
     float scaleZ = trackState.exemplarSize / sz;
 
     float searchSize = float((trackState.instanceSize - trackState.exemplarSize) / 2);
@@ -356,7 +363,7 @@ Mat TrackerDaSiamRPNImpl::generateAnchors()
 
     for (auto i = 0; i < anchorNum; i++)
     {
-        int ws = int(sqrt(size / ratios[i]));
+        int ws = int(std::sqrt(size / ratios[i]));
         int hs = int(ws * ratios[i]);
 
         float wws = float(ws) * scales;
@@ -425,16 +432,22 @@ Mat TrackerDaSiamRPNImpl::getSubwindow(Mat& img, const Rect2f& targetBox, float 
 
     return zCrop;
 }
+
 Ptr<TrackerDaSiamRPN> TrackerDaSiamRPN::create(const TrackerDaSiamRPN::Params& parameters)
 {
     return makePtr<TrackerDaSiamRPNImpl>(parameters);
+}
+
+Ptr<TrackerDaSiamRPN> TrackerDaSiamRPN::create(const dnn::Net& siam_rpn, const dnn::Net& kernel_cls1, const dnn::Net& kernel_r1)
+{
+    return makePtr<TrackerDaSiamRPNImpl>(siam_rpn, kernel_cls1, kernel_r1);
 }
 
 #else  // OPENCV_HAVE_DNN
 Ptr<TrackerDaSiamRPN> TrackerDaSiamRPN::create(const TrackerDaSiamRPN::Params& parameters)
 {
     (void)(parameters);
-    CV_Error(cv::Error::StsNotImplemented, "to use GOTURN, the tracking module needs to be built with opencv_dnn !");
+    CV_Error(cv::Error::StsNotImplemented, "to use DaSiamRPN, the tracking module needs to be built with opencv_dnn !");
 }
 #endif  // OPENCV_HAVE_DNN
 }

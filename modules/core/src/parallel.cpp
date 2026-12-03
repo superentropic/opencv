@@ -72,6 +72,10 @@
     #endif
 #endif
 
+#if defined (__QNX__)
+    #include <sys/syspage.h>
+#endif
+
 #ifndef OPENCV_DISABLE_THREAD_SUPPORT
     #include <thread>
 #endif
@@ -84,7 +88,7 @@
     #define HAVE_GCD
 #endif
 
-#if defined _MSC_VER && _MSC_VER >= 1600
+#if defined _MSC_VER
     #define HAVE_CONCURRENCY
 #endif
 
@@ -124,10 +128,10 @@
 #elif defined HAVE_GCD
     #include <dispatch/dispatch.h>
     #include <pthread.h>
-#elif defined WINRT && _MSC_VER < 1900
-    #include <ppltasks.h>
 #elif defined HAVE_CONCURRENCY
     #include <ppl.h>
+#elif defined HAVE_PTHREADS_PF
+    #include <pthread.h>
 #endif
 
 
@@ -443,15 +447,69 @@ namespace {
             this->ParallelLoopBodyWrapper::operator()(cv::Range(i, i + 1));
         }
     };
+
+    // PPL's default auto_partitioner silently skips whole chunks of the range on
+    // ARM64 (unfixed MSVC bug, developercommunity.visualstudio.com/t/1027444).
+    template <typename Body>
+    static inline void pplParallelFor(int first, int last, const Body& body)
+    {
+#if defined(_M_ARM64) || defined(_M_ARM64EC)
+        // static_partitioner just spawns one task per worker; the atomic loop rebalances.
+        if (first >= last)
+            return;
+
+        const int total = last - first;
+        // cv::getNumThreads() returns 0 for WINRT, which also reaches this function.
+        const unsigned vps = Concurrency::CurrentScheduler::Get()->GetNumberOfVirtualProcessors();
+        const unsigned workers = std::min(std::max(1u, vps), (unsigned)total);
+
+        // total<=workers means one unit each, so skip the contended claim loop below.
+        if (total <= (int)workers)
+        {
+            Concurrency::parallel_for(first, last, body, Concurrency::static_partitioner());
+            return;
+        }
+
+        const int remaining_multiplier = std::min(total,
+                (int)std::max(std::min(100u, workers * 4), workers * 2));  // experimental value
+
+        std::atomic<int> current_task(0);
+        const auto worker = [&](int)
+        {
+            for (;;)
+            {
+                int chunk_size = std::max(1, (total - current_task) / remaining_multiplier);
+                int id = current_task.fetch_add(chunk_size, std::memory_order_relaxed);
+                if (id >= total)
+                    break;
+                int end_id = std::min(total, id + chunk_size);
+                for (int i = first + id; i < first + end_id; ++i)
+                    body(i);
+            }
+        };
+        Concurrency::parallel_for(0, (int)workers, worker, Concurrency::static_partitioner());
+        CV_Assert(current_task >= total);
+#else
+        Concurrency::parallel_for(first, last, body);
+#endif
+    }
 #else
     typedef ParallelLoopBodyWrapper ProxyLoopBody;
 #endif
 
 #if defined HAVE_TBB
     #if TBB_INTERFACE_VERSION >= 8000
-        static tbb::task_arena tbbArena(tbb::task_arena::automatic);
+        static tbb::task_arena& getTbbArena() {
+            // Keep the TBB object alive until process termination to avoid static
+            // destruction during process teardown on Windows.
+            CV_SINGLETON_LAZY_INIT_REF(tbb::task_arena, new tbb::task_arena(tbb::task_arena::automatic));
+        }
     #else
-        static tbb::task_scheduler_init tbbScheduler(tbb::task_scheduler_init::deferred);
+        static tbb::task_scheduler_init& getTbbScheduler() {
+            // Keep the TBB object alive until process termination to avoid static
+            // destruction during process teardown on Windows.
+            CV_SINGLETON_LAZY_INIT_REF(tbb::task_scheduler_init, new tbb::task_scheduler_init(tbb::task_scheduler_init::deferred));
+        }
     #endif
 #elif defined HAVE_HPX
 // nothing for HPX
@@ -459,10 +517,6 @@ namespace {
 static inline int _initMaxThreads()
 {
     int maxThreads = omp_get_max_threads();
-    if (!utils::getConfigurationParameterBool("OPENCV_FOR_OPENMP_DYNAMIC_DISABLE", false))
-    {
-        omp_set_dynamic(1);
-    }
     return maxThreads;
 }
 static int numThreadsMax = _initMaxThreads();
@@ -570,7 +624,7 @@ static void parallel_for_impl(const cv::Range& range, const cv::ParallelLoopBody
 #if defined HAVE_TBB
 
 #if TBB_INTERFACE_VERSION >= 8000
-        tbbArena.execute(pbody);
+        getTbbArena().execute(pbody);
 #else
         pbody();
 #endif
@@ -591,18 +645,18 @@ static void parallel_for_impl(const cv::Range& range, const cv::ParallelLoopBody
 
 #elif defined WINRT
 
-        Concurrency::parallel_for(stripeRange.start, stripeRange.end, pbody);
+        pplParallelFor(stripeRange.start, stripeRange.end, pbody);
 
 #elif defined HAVE_CONCURRENCY
 
         if(!pplScheduler || pplScheduler->Id() == Concurrency::CurrentScheduler::Id())
         {
-            Concurrency::parallel_for(stripeRange.start, stripeRange.end, pbody);
+            pplParallelFor(stripeRange.start, stripeRange.end, pbody);
         }
         else
         {
             pplScheduler->Attach();
-            Concurrency::parallel_for(stripeRange.start, stripeRange.end, pbody);
+            pplParallelFor(stripeRange.start, stripeRange.end, pbody);
             Concurrency::CurrentScheduler::Detach();
         }
 
@@ -639,13 +693,13 @@ int getNumThreads(void)
 #if defined HAVE_TBB
 
 #if TBB_INTERFACE_VERSION >= 9100
-    return tbbArena.max_concurrency();
+    return getTbbArena().max_concurrency();
 #elif TBB_INTERFACE_VERSION >= 8000
     return numThreads > 0
         ? numThreads
         : tbb::task_scheduler_init::default_num_threads();
 #else
-    return tbbScheduler.is_active()
+    return getTbbScheduler().is_active()
            ? numThreads
            : tbb::task_scheduler_init::default_num_threads();
 #endif
@@ -723,11 +777,11 @@ void setNumThreads( int threads_ )
 #ifdef HAVE_TBB
 
 #if TBB_INTERFACE_VERSION >= 8000
-    if(tbbArena.is_active()) tbbArena.terminate();
-    if(threads > 0) tbbArena.initialize(threads);
+    if(getTbbArena().is_active()) getTbbArena().terminate();
+    if(threads > 0) getTbbArena().initialize(threads);
 #else
-    if(tbbScheduler.is_active()) tbbScheduler.terminate();
-    if(threads > 0) tbbScheduler.initialize(threads);
+    if(getTbbScheduler().is_active()) getTbbScheduler().terminate();
+    if(threads > 0) getTbbScheduler().initialize(threads);
 #endif
 
 #elif defined HAVE_HPX
@@ -789,7 +843,7 @@ int getThreadNum()
         return 0;
     #endif
 #elif defined HAVE_HPX
-        return (int)(hpx::get_num_worker_threads());
+    return (int)(hpx::get_num_worker_threads());
 #elif defined HAVE_OPENMP
     return omp_get_thread_num();
 #elif defined HAVE_GCD
@@ -868,7 +922,22 @@ int getNumberOfCPUsImpl(const char *filename)
 
 #if defined CV_HAVE_CGROUPS
 static inline
-unsigned getNumberOfCPUsCFS()
+unsigned getNumberOfCPUsCFSv2()
+{
+    int cfs_quota = 0;
+    int cfs_period = 0;
+
+    std::ifstream ss_cpu_max("/sys/fs/cgroup/cpu.max", std::ios::in | std::ios::binary);
+    ss_cpu_max >> cfs_quota >> cfs_period;
+
+    if (ss_cpu_max.fail() || cfs_quota < 1 || cfs_period < 1) /* values must not be 0 or negative */
+        return 0;
+
+    return (unsigned)std::max(1, cfs_quota/cfs_period);
+}
+
+static inline
+unsigned getNumberOfCPUsCFSv1()
 {
     int cfs_quota = 0;
     {
@@ -888,7 +957,7 @@ unsigned getNumberOfCPUsCFS()
             return 0;
     }
 
-    return (unsigned)max(1, cfs_quota/cfs_period);
+    return (unsigned)std::max(1, cfs_quota/cfs_period);
 }
 #endif
 
@@ -910,8 +979,7 @@ int getNumberOfCPUs_()
      * the minimum most value as it has high probablity of being right and safe.
      * Return 1 if we get 0 or not found on all methods.
     */
-#if defined CV_CXX11 \
-    && !defined(__MINGW32__) /* not implemented (2020-03) */ \
+#if !defined(__MINGW32__) /* not implemented (2020-03) */
 
     /*
      * Check for this standard C++11 way, we do not return directly because
@@ -927,7 +995,7 @@ int getNumberOfCPUs_()
 #if defined _WIN32
 
     SYSTEM_INFO sysinfo = {};
-#if (defined(_M_ARM) || defined(_M_ARM64) || defined(_M_X64) || defined(WINRT)) && _WIN32_WINNT >= 0x501
+#if (defined(_M_ARM) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(_M_X64) || defined(WINRT)) && _WIN32_WINNT >= 0x501
     GetNativeSystemInfo( &sysinfo );
 #else
     GetSystemInfo( &sysinfo );
@@ -965,8 +1033,11 @@ int getNumberOfCPUs_()
     static unsigned ncpus_impl_cpuset = (unsigned)getNumberOfCPUsImpl("/sys/fs/cgroup/cpuset/cpuset.cpus");
     ncpus = minNonZero(ncpus, ncpus_impl_cpuset);
 
-    static unsigned ncpus_impl_cfs = getNumberOfCPUsCFS();
-    ncpus = minNonZero(ncpus, ncpus_impl_cfs);
+    static unsigned ncpus_impl_cfs_v1 = getNumberOfCPUsCFSv1();
+    ncpus = minNonZero(ncpus, ncpus_impl_cfs_v1);
+
+    static unsigned ncpus_impl_cfs_v2 = getNumberOfCPUsCFSv2();
+    ncpus = minNonZero(ncpus, ncpus_impl_cfs_v2);
 #endif
 
     static unsigned ncpus_impl_devices = (unsigned)getNumberOfCPUsImpl("/sys/devices/system/cpu/online");
@@ -992,7 +1063,9 @@ int getNumberOfCPUs_()
 
     static unsigned cpu_count_sysconf = (unsigned)sysconf( _SC_NPROCESSORS_ONLN );
     ncpus = minNonZero(ncpus, cpu_count_sysconf);
-
+#elif defined (__QNX__)
+    static unsigned cpu_count_sysconf = _syspage_ptr->num_cpu;
+    ncpus = minNonZero(ncpus, cpu_count_sysconf);
 #endif
 
     return ncpus != 0 ? ncpus : 1;

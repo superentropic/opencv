@@ -95,7 +95,7 @@ static bool createEncodeHuffmanTable( const int* src, unsigned* table, int max_s
 
     if( size > max_size )
     {
-        CV_Error(CV_StsOutOfRange, "too big maximum Huffman code size");
+        CV_Error(cv::Error::StsOutOfRange, "too big maximum Huffman code size");
     }
 
     memset( table, 0, size*sizeof(table[0]));
@@ -161,7 +161,7 @@ public:
     inline void put_bits(unsigned bits, int len)
     {
         CV_Assert(len >=0 && len < 32);
-        if((m_pos == (data.size() - 1) && len > bits_free) || m_pos == data.size())
+        if((m_pos == (data.size() - 1) && len >= bits_free) || m_pos == data.size())
         {
             resize(int(2*data.size()));
         }
@@ -268,7 +268,7 @@ public:
             m_buffer_list[0].finish();
 
             m_data_len = m_buffer_list[0].get_len();
-            m_last_bit_len = m_buffer_list[0].get_bits_free() ? 32 - m_buffer_list[0].get_bits_free() : 0;
+            m_last_bit_len = 32 - m_buffer_list[0].get_bits_free();
 
             return m_buffer_list[0].get_data();
         }
@@ -331,9 +331,14 @@ public:
         }
 
         //bits == 0 means that last element shouldn't be used.
-        m_output_buffer[m_data_len++] = currval;
-
-        m_last_bit_len = -bits;
+        if (bits != 0) {
+            m_output_buffer[m_data_len++] = currval;
+            m_last_bit_len = -bits;
+        }
+        else
+        {
+            m_last_bit_len = 32;
+        }
 
         return &m_output_buffer[0];
     }
@@ -448,7 +453,7 @@ public:
 
     bool isOpened() const CV_OVERRIDE { return container.isOpenedStream(); }
 
-    void write(InputArray _img) CV_OVERRIDE
+    bool write(InputArray _img) CV_OVERRIDE
     {
         Mat img = _img.getMat();
         size_t chunkPointer = container.getStreamPos();
@@ -482,7 +487,7 @@ public:
             colorspace = COLORSPACE_YUV444P;
         }
         else
-            CV_Error(CV_StsBadArg, "Invalid combination of specified video colorspace and the input image colorspace");
+            CV_Error(cv::Error::StsBadArg, "Invalid combination of specified video colorspace and the input image colorspace");
 
         if( !rawstream ) {
             int avi_index = container.getAVIIndex(0, dc);
@@ -499,6 +504,7 @@ public:
             container.pushFrameSize(tempChunkPointer - chunkPointer - 8);       // Size excludes '00dc' and size field
             container.endWriteChunk(); // end '00dc'
         }
+        return true;
     }
 
     double getProperty(int propId) const CV_OVERRIDE
@@ -508,11 +514,11 @@ public:
         if( propId == VIDEOWRITER_PROP_FRAMEBYTES )
         {
             bool isEmpty = container.isEmptyFrameSize();
-            return isEmpty ? 0. : container.atFrameSize(container.countFrameSize() - 1);
+            return isEmpty ? static_cast<double>(CAP_PROP_UNKNOWN) : container.atFrameSize(container.countFrameSize() - 1);
         }
         if( propId == VIDEOWRITER_PROP_NSTRIPES )
             return nstripes;
-        return 0.;
+        return static_cast<double>(CAP_PROP_UNKNOWN);
     }
 
     bool setProperty(int propId, double value) CV_OVERRIDE
@@ -1167,8 +1173,6 @@ public:
         fdct_qtab(_fdct_qtab),
         cat_table(_cat_table)
     {
-#if 0  // disable parallel processing due to buffer overrun bug: https://github.com/opencv/opencv/issues/19634
-
         //empirically found value. if number of pixels is less than that value there is no sense to parallelize it.
         const int min_pixels_count = 96*96;
 
@@ -1193,12 +1197,6 @@ public:
         int max_stripes = (height - 1)/y_step + 1;
 
         stripes_count = std::min(stripes_count, max_stripes);
-
-#else
-        if (nstripes > 1)
-            CV_LOG_ONCE_WARNING(NULL, "VIDEOIO/MJPEG: parallel processing is disabled: https://github.com/opencv/opencv/issues/19634");
-        stripes_count = 1;
-#endif
 
         m_buffer_list.allocate_buffers(stripes_count, (height*width*2)/stripes_count);
     }

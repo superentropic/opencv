@@ -132,6 +132,8 @@ public:
     //! the update operator
     void apply(InputArray image, OutputArray fgmask, double learningRate) CV_OVERRIDE;
 
+    void apply(InputArray image, InputArray knownForegroundMask, OutputArray fgmask, double learningRate) CV_OVERRIDE;
+
     //! computes a background image which are the mean of all background gaussians
     virtual void getBackgroundImage(OutputArray backgroundImage) const CV_OVERRIDE;
 
@@ -342,7 +344,7 @@ protected:
 #endif
 };
 
-CV_INLINE void
+static inline void
         _cvUpdatePixelBackgroundNP(int x_idx, const uchar* data, int nchannels, int m_nN,
         uchar* m_aModel,
         uchar* m_nNextLongUpdate,
@@ -393,7 +395,7 @@ CV_INLINE void
     };
 }
 
-CV_INLINE int
+static inline int
         _cvCheckPixelBackgroundNP(const uchar* data, int nchannels,
         int m_nN,
         uchar* m_aModel,
@@ -526,7 +528,9 @@ public:
                int _nkNN,
                float _fTau,
                bool _bShadowDetection,
-               uchar _nShadowDetection)
+               uchar _nShadowDetection,
+               const Mat& _knownForegroundMask)
+            :  knownForegroundMask(_knownForegroundMask)
     {
         src = &_src;
         dst = &_dst;
@@ -587,6 +591,17 @@ public:
                         m_nShortCounter,
                         include
                         );
+                // Check that foreground mask exists
+                if (!knownForegroundMask.empty()) {
+                    // If input mask states pixel is foreground
+                    if (knownForegroundMask.at<uchar>(y, x) > 0)
+                    {
+                        mask[x] = 255; // ensure output mask marks this pixel as FG
+                        data += nchannels;
+                        m_aModel += m_nN*3*ndata;
+                        continue;
+                    }
+                }
                 switch (result)
                 {
                     case 0:
@@ -626,6 +641,7 @@ public:
     int m_nkNN;
     bool m_bShadowDetection;
     uchar m_nShadowDetection;
+    const Mat& knownForegroundMask;
 };
 
 #ifdef HAVE_OPENCL
@@ -649,9 +665,9 @@ bool BackgroundSubtractorKNNImpl::ocl_apply(InputArray _image, OutputArray _fgma
     // calculate update parameters (using alpha)
     int Kshort,Kmid,Klong;
     //approximate exponential learning curve
-    Kshort=(int)(log(0.7)/log(1-learningRate))+1;//Kshort
-    Kmid=(int)(log(0.4)/log(1-learningRate))-Kshort+1;//Kmid
-    Klong=(int)(log(0.1)/log(1-learningRate))-Kshort-Kmid+1;//Klong
+    Kshort=(int)(std::log(0.7)/std::log(1-learningRate))+1;//Kshort
+    Kmid=(int)(std::log(0.4)/std::log(1-learningRate))-Kshort+1;//Kmid
+    Klong=(int)(std::log(0.1)/std::log(1-learningRate))-Kshort-Kmid+1;//Klong
 
     //refresh rates
     int nShortUpdate = (Kshort/nN)+1;
@@ -728,7 +744,12 @@ void BackgroundSubtractorKNNImpl::create_ocl_apply_kernel()
 
 #endif
 
-void BackgroundSubtractorKNNImpl::apply(InputArray _image, OutputArray _fgmask, double learningRate)
+// Base 3 version class
+void BackgroundSubtractorKNNImpl::apply(InputArray _image, OutputArray _fgmask, double learningRate) {
+    apply(_image,  noArray(), _fgmask, learningRate);
+}
+
+void BackgroundSubtractorKNNImpl::apply(InputArray _image, InputArray _knownForegroundMask, OutputArray _fgmask, double learningRate)
 {
     CV_INSTRUMENT_REGION();
 
@@ -757,6 +778,14 @@ void BackgroundSubtractorKNNImpl::apply(InputArray _image, OutputArray _fgmask, 
     _fgmask.create( image.size(), CV_8U );
     Mat fgmask = _fgmask.getMat();
 
+    Mat knownForegroundMask = _knownForegroundMask.getMat();
+
+    if(!knownForegroundMask.empty())
+    {
+    CV_Assert(knownForegroundMask.type() == CV_8UC1);
+    CV_Assert(knownForegroundMask.size() == image.size());
+    }
+
     ++nframes;
     learningRate = learningRate >= 0 && nframes > 1 ? learningRate : 1./std::min( 2*nframes, history );
     CV_Assert(learningRate >= 0);
@@ -765,9 +794,9 @@ void BackgroundSubtractorKNNImpl::apply(InputArray _image, OutputArray _fgmask, 
     // calculate update parameters (using alpha)
     int Kshort,Kmid,Klong;
     //approximate exponential learning curve
-    Kshort=(int)(log(0.7)/log(1-learningRate))+1;//Kshort
-    Kmid=(int)(log(0.4)/log(1-learningRate))-Kshort+1;//Kmid
-    Klong=(int)(log(0.1)/log(1-learningRate))-Kshort-Kmid+1;//Klong
+    Kshort=(int)(std::log(0.7)/std::log(1-learningRate))+1;//Kshort
+    Kmid=(int)(std::log(0.4)/std::log(1-learningRate))-Kshort+1;//Kmid
+    Klong=(int)(std::log(0.1)/std::log(1-learningRate))-Kshort-Kmid+1;//Klong
 
     //refresh rates
     int nShortUpdate = (Kshort/nN)+1;
@@ -791,7 +820,8 @@ void BackgroundSubtractorKNNImpl::apply(InputArray _image, OutputArray _fgmask, 
                              nkNN,
                              fTau,
                              bShadowDetection,
-                             nShadowDetection),
+                             nShadowDetection,
+                             knownForegroundMask),
                              image.total()/(double)(1 << 16));
 
     nShortCounter++;//0,1,...,nShortUpdate-1

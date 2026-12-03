@@ -118,6 +118,7 @@ public:
     //! default allocator
     CV_WRAP static GpuMat::Allocator* defaultAllocator();
     CV_WRAP static void setDefaultAllocator(GpuMat::Allocator* allocator);
+    CV_WRAP static GpuMat::Allocator* getStdAllocator();
 
     //! default constructor
     CV_WRAP explicit GpuMat(GpuMat::Allocator* allocator = GpuMat::defaultAllocator());
@@ -156,6 +157,10 @@ public:
 
     //! decreases reference counter, deallocate the data when reference counter reaches 0
     CV_WRAP void release();
+
+    //! allocates or reuses underlying storage to fit the requested 2D size and type (no-op if already compatible)
+    void fit(int rows, int cols, int type);
+    void fit(Size size, int type);
 
     //! swaps with other smart pointer
     CV_WRAP void swap(GpuMat& mat);
@@ -198,16 +203,32 @@ public:
     CV_WRAP GpuMat clone() const;
 
     //! copies the GpuMat content to device memory (Blocking call)
-    CV_WRAP void copyTo(OutputArray dst) const;
+    void copyTo(OutputArray dst) const;
+    //! bindings overload which copies the GpuMat content to device memory (Blocking call)
+    CV_WRAP void copyTo(CV_OUT GpuMat& dst) const {
+        copyTo(static_cast<OutputArray>(dst));
+    }
 
     //! copies the GpuMat content to device memory (Non-Blocking call)
-    CV_WRAP void copyTo(OutputArray dst, Stream& stream) const;
+    void copyTo(OutputArray dst, Stream& stream) const;
+    //! bindings overload which copies the GpuMat content to device memory (Non-Blocking call)
+    CV_WRAP void copyTo(CV_OUT GpuMat& dst, Stream& stream) const {
+        copyTo(static_cast<OutputArray>(dst), stream);
+    }
 
     //! copies those GpuMat elements to "m" that are marked with non-zero mask elements (Blocking call)
-    CV_WRAP void copyTo(OutputArray dst, InputArray mask) const;
+    void copyTo(OutputArray dst, InputArray mask) const;
+    //! bindings overload which copies those GpuMat elements to "m" that are marked with non-zero mask elements (Blocking call)
+    CV_WRAP void copyTo(CV_OUT GpuMat& dst, GpuMat& mask) const {
+        copyTo(static_cast<OutputArray>(dst), static_cast<InputArray>(mask));
+    }
 
     //! copies those GpuMat elements to "m" that are marked with non-zero mask elements (Non-Blocking call)
-    CV_WRAP void copyTo(OutputArray dst, InputArray mask, Stream& stream) const;
+    void copyTo(OutputArray dst, InputArray mask, Stream& stream) const;
+    //! bindings overload which copies those GpuMat elements to "m" that are marked with non-zero mask elements (Non-Blocking call)
+    CV_WRAP void copyTo(CV_OUT GpuMat& dst, GpuMat& mask, Stream& stream) const {
+        copyTo(static_cast<OutputArray>(dst), static_cast<InputArray>(mask), stream);
+    }
 
     //! sets some of the GpuMat elements to s (Blocking call)
     CV_WRAP GpuMat& setTo(Scalar s);
@@ -222,19 +243,38 @@ public:
     CV_WRAP GpuMat& setTo(Scalar s, InputArray mask, Stream& stream);
 
     //! converts GpuMat to another datatype (Blocking call)
-    CV_WRAP void convertTo(OutputArray dst, int rtype) const;
+    void convertTo(OutputArray dst, int rtype) const;
+    //! bindings overload which converts GpuMat to another datatype (Blocking call)
+    CV_WRAP void convertTo(CV_OUT GpuMat& dst, int rtype) const {
+        convertTo(static_cast<OutputArray>(dst), rtype);
+    }
 
     //! converts GpuMat to another datatype (Non-Blocking call)
-    CV_WRAP void convertTo(OutputArray dst, int rtype, Stream& stream) const;
+    void convertTo(OutputArray dst, int rtype, Stream& stream) const;
+    //! bindings overload which converts GpuMat to another datatype (Non-Blocking call)
+    CV_WRAP void convertTo(CV_OUT GpuMat& dst, int rtype, Stream& stream) const {
+        convertTo(static_cast<OutputArray>(dst), rtype, stream);
+    }
 
     //! converts GpuMat to another datatype with scaling (Blocking call)
-    CV_WRAP void convertTo(OutputArray dst, int rtype, double alpha, double beta = 0.0) const;
+    void convertTo(OutputArray dst, int rtype, double alpha, double beta = 0.0) const;
+
+    //! bindings overload which converts GpuMat to another datatype with scaling(Blocking call)
+#ifdef OPENCV_BINDINGS_PARSER
+    CV_WRAP void convertTo(CV_OUT GpuMat& dst, int rtype, double alpha=1.0, double beta = 0.0) const {
+        convertTo(static_cast<OutputArray>(dst), rtype, alpha, beta);
+    }
+#endif
 
     //! converts GpuMat to another datatype with scaling (Non-Blocking call)
-    CV_WRAP void convertTo(OutputArray dst, int rtype, double alpha, Stream& stream) const;
+    void convertTo(OutputArray dst, int rtype, double alpha, Stream& stream) const;
 
     //! converts GpuMat to another datatype with scaling (Non-Blocking call)
-    CV_WRAP void convertTo(OutputArray dst, int rtype, double alpha, double beta, Stream& stream) const;
+    void convertTo(OutputArray dst, int rtype, double alpha, double beta, Stream& stream) const;
+    //! bindings overload which converts GpuMat to another datatype with scaling (Non-Blocking call)
+    CV_WRAP void convertTo(CV_OUT GpuMat& dst, int rtype, double alpha, double beta, Stream& stream) const {
+        convertTo(static_cast<OutputArray>(dst), rtype, alpha, beta, stream);
+    }
 
     CV_WRAP void assignTo(GpuMat& m, int type = -1) const;
 
@@ -358,7 +398,7 @@ struct CV_EXPORTS_W GpuData
 class CV_EXPORTS_W GpuMatND
 {
 public:
-    using SizeArray = std::vector<int>;
+    using SizeArray = MatShape;
     using StepArray = std::vector<size_t>;
     using IndexArray = std::vector<int>;
 
@@ -369,14 +409,14 @@ public:
     GpuMatND();
 
     /** @overload
-    @param size Array of integers specifying an n-dimensional array shape.
+    @param shape Array of integers specifying an n-dimensional array shape.
     @param type Array type. Use CV_8UC1, ..., CV_16FC4 to create 1-4 channel matrices, or
     CV_8UC(n), ..., CV_64FC(n) to create multi-channel (up to CV_CN_MAX channels) matrices.
     */
-    GpuMatND(SizeArray size, int type);
+    GpuMatND(const MatShape& shape, int type);
 
     /** @overload
-    @param size Array of integers specifying an n-dimensional array shape.
+    @param shape Array of integers specifying an n-dimensional array shape.
     @param type Array type. Use CV_8UC1, ..., CV_16FC4 to create 1-4 channel matrices, or
     CV_8UC(n), ..., CV_64FC(n) to create multi-channel (up to CV_CN_MAX channels) matrices.
     @param data Pointer to the user data. Matrix constructors that take data and step parameters do not
@@ -384,10 +424,11 @@ public:
     data, which means that no data is copied. This operation is very efficient and can be used to
     process external data using OpenCV functions. The external data is not automatically deallocated, so
     you should take care of it.
-    @param step Array of _size.size()-1 steps in case of a multi-dimensional array (the last step is always
-    set to the element size). If not specified, the matrix is assumed to be continuous.
+    @param step Array of shape.size() or shape.size()-1 steps in case of a multi-dimensional array
+    (if specified, the last step must be equal to the element size, otherwise it will be added as such).
+    If not specified, the matrix is assumed to be continuous.
     */
-    GpuMatND(SizeArray size, int type, void* data, StepArray step = StepArray());
+    GpuMatND(const MatShape& shape, int type, void* data, StepArray step = StepArray());
 
     /** @brief Allocates GPU memory.
     Suppose there is some GPU memory already allocated. In that case, this method may choose to reuse that
@@ -396,11 +437,18 @@ public:
     (i.e., isSubmatrix() is false). In other words, this method guarantees that the GPU memory allocated by
     this method is always continuous and is not a sub-region of another GpuMatND.
     */
-    void create(SizeArray size, int type);
+    void create(const MatShape& shape, int type);
 
     void release();
 
     void swap(GpuMatND& m) noexcept;
+
+    /** @brief Allocates or reuses underlying storage to fit the requested n-D size and type.
+    - No-op if already compatible (sufficient capacity, continuous, not a submatrix, not external, no ROI).
+    - Reallocates otherwise.
+    Mirrors 2D GpuMat::fit semantics for multi-dimensional tensors.
+    */
+    void fit(const MatShape& shape, int type);
 
     /** @brief Creates a full copy of the array and the underlying data.
     The method creates a full copy of the array. It mimics the behavior of Mat::clone(), i.e.
@@ -452,16 +500,8 @@ public:
     GpuMatND(const GpuMatND&) = default;
     GpuMatND& operator=(const GpuMatND&) = default;
 
-#if defined(__GNUC__) && __GNUC__ < 5
-    // error: function '...' defaulted on its first declaration with an exception-specification
-    // that differs from the implicit declaration '...'
-
     GpuMatND(GpuMatND&&) = default;
     GpuMatND& operator=(GpuMatND&&) = default;
-#else
-    GpuMatND(GpuMatND&&) noexcept = default;
-    GpuMatND& operator=(GpuMatND&&) noexcept = default;
-#endif
 
     void upload(InputArray src);
     void upload(InputArray src, Stream& stream);
@@ -501,7 +541,7 @@ public:
 
 private:
     //! internal use
-    void setFields(SizeArray size, int type, StepArray step = StepArray());
+    void setFields(MatShape size, int type, StepArray step = StepArray());
 
 public:
     /*! includes several bit-fields:
@@ -516,7 +556,7 @@ public:
     int dims;
 
     //! shape of this array
-    SizeArray size;
+    MatShape size;
 
     /*! step values
     Their semantics is identical to the semantics of step for Mat.
@@ -543,6 +583,11 @@ private:
     size_t offset;
 };
 
+// Provide namespace-level aliases for nested array types used in bindings
+using SizeArray = GpuMatND::SizeArray;
+using StepArray = GpuMatND::StepArray;
+using IndexArray = GpuMatND::IndexArray;
+
 /** @brief Creates a continuous matrix.
 
 @param rows Row count.
@@ -566,6 +611,29 @@ CV_EXPORTS_W void createContinuous(int rows, int cols, int type, OutputArray arr
 The function does not reallocate memory if the matrix has proper attributes already.
  */
 CV_EXPORTS_W void ensureSizeIsEnough(int rows, int cols, int type, OutputArray arr);
+
+/** @brief Bindings overload to create a GpuMat from existing GPU memory.
+@param rows Row count.
+@param cols Column count.
+@param type Type of the matrix.
+@param cudaMemoryAddress Address of the allocated GPU memory on the device. This does not allocate matrix data. Instead, it just initializes the matrix header that points to the specified \a cudaMemoryAddress, which means that no data is copied. This operation is very efficient and can be used to process external data using OpenCV functions. The external data is not automatically deallocated, so you should take care of it.
+@param step Number of bytes each matrix row occupies. The value should include the padding bytes at the end of each row, if any. If the parameter is missing (set to Mat::AUTO_STEP ), no padding is assumed and the actual step is calculated as cols*elemSize(). See GpuMat::elemSize.
+@note Overload for generation of bindings only, not exported or intended for use internally from C++.
+ */
+CV_EXPORTS_W GpuMat inline createGpuMatFromCudaMemory(int rows, int cols, int type, size_t cudaMemoryAddress, size_t step = Mat::AUTO_STEP) {
+    return GpuMat(rows, cols, type, reinterpret_cast<void*>(cudaMemoryAddress), step);
+}
+
+ /** @overload
+@param size 2D array size: Size(cols, rows). In the Size() constructor, the number of rows and the number of columns go in the reverse order.
+@param type Type of the matrix.
+@param cudaMemoryAddress Address of the allocated GPU memory on the device. This does not allocate matrix data. Instead, it just initializes the matrix header that points to the specified \a cudaMemoryAddress, which means that no data is copied. This operation is very efficient and can be used to process external data using OpenCV functions. The external data is not automatically deallocated, so you should take care of it.
+@param step Number of bytes each matrix row occupies. The value should include the padding bytes at the end of each row, if any. If the parameter is missing (set to Mat::AUTO_STEP ), no padding is assumed and the actual step is calculated as cols*elemSize(). See GpuMat::elemSize.
+@note Overload for generation of bindings only, not exported or intended for use internally from C++.
+ */
+CV_EXPORTS_W inline GpuMat createGpuMatFromCudaMemory(Size size, int type, size_t cudaMemoryAddress, size_t step = Mat::AUTO_STEP) {
+    return GpuMat(size, type, reinterpret_cast<void*>(cudaMemoryAddress), step);
+}
 
 /** @brief BufferPool for use with CUDA streams
 
@@ -921,6 +989,13 @@ private:
     friend class DefaultDeviceInitializer;
 };
 
+
+/** @brief Bindings overload to create a Stream object from the address stored in an existing CUDA Runtime API stream pointer (cudaStream_t).
+@param cudaStreamMemoryAddress Memory address stored in a CUDA Runtime API stream pointer (cudaStream_t). The created Stream object does not perform any allocation or deallocation and simply wraps existing raw CUDA Runtime API stream pointer.
+@note Overload for generation of bindings only, not exported or intended for use internally from C++.
+ */
+CV_EXPORTS_W Stream wrapStream(size_t cudaStreamMemoryAddress);
+
 class CV_EXPORTS_W Event
 {
 public:
@@ -1260,14 +1335,17 @@ private:
 CV_EXPORTS_W void printCudaDeviceInfo(int device);
 CV_EXPORTS_W void printShortCudaDeviceInfo(int device);
 
-/** @brief Converts an array to half precision floating number.
-
-@param _src input array.
-@param _dst output array.
-@param stream Stream for the asynchronous version.
-@sa convertFp16
+/** @brief Returns the MatAllocator that backs cv::UMat with CUDA device memory
+@note
+  Assign it to @ref cv::UMat::allocator "UMat::allocator" before the data is allocated. Host
+  and device copies are kept in sync with synchronous cudaMemcpy calls and the buffers are
+  always packed and continuous. The allocator provides device storage only: no cv:: function
+  dispatches to CUDA for UMat input, and because the T-API branch tests only whether OpenCL
+  is active it would hand the CUDA pointer to the OpenCL driver, so
+  cv::ocl::setUseOpenCL(false) is required. UMatUsageFlags are ignored.
+@return the allocator, or NULL when OpenCV is built without CUDA support
 */
-CV_EXPORTS void convertFp16(InputArray _src, OutputArray _dst, Stream& stream = Stream::Null());
+CV_EXPORTS MatAllocator* getCudaAllocator();
 
 //! @} cudacore_init
 

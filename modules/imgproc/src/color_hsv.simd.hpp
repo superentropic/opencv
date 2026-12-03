@@ -5,19 +5,6 @@
 #include "precomp.hpp"
 #include "opencv2/core/hal/intrin.hpp"
 
-#if CV_SIMD_SCALABLE
-/* FIX IT:
-// std::swap(a, b) is not available for RVV vector types,
-// and CV_SWAP needs another "t" as input,
-// For compatibility, we swap RVV vector manually by using this macro.
-
-// If others scalable types (e.g. type in ARM SVE) can use std::swap,
-// then replace CV_SIMD_SCALABLE with CV_RVV.
-// If std::swap is available for RVV vector types in future, remove this macro.
-*/
-#define swap(a, b) {auto t = a; a = b; b = t;}
-#endif
-
 namespace cv {
 namespace hal {
 CV_CPU_OPTIMIZATION_NAMESPACE_BEGIN
@@ -98,11 +85,20 @@ struct RGB2HSV_b
 
         int i = 0;
 
-#if CV_SIMD || CV_SIMD_SCALABLE
+#if (CV_SIMD || CV_SIMD_SCALABLE)
         const int vsize = VTraits<v_uint8>::vlanes();
-        for ( ; i <= n - vsize;
+        for ( ; i < n;
               i += vsize, src += scn*vsize, dst += 3*vsize)
         {
+            if ( i > n - vsize ) {
+                if (i == 0 || src == dst) {
+                    break;
+                }
+                int backup = i - (n - vsize);
+                i = n - vsize;
+                src -= backup * scn;
+                dst -= backup * 3;
+            }
             v_uint8 b, g, r;
             if(scn == 4)
             {
@@ -115,7 +111,7 @@ struct RGB2HSV_b
             }
 
             if(bidx)
-                swap(b, r);
+                v_swap(b, r);
 
             v_uint8 h, s, v;
             v_uint8 vmin;
@@ -130,7 +126,7 @@ struct RGB2HSV_b
 
             // sdiv = sdiv_table[v]
             v_int32 sdiv0, sdiv1, sdiv2, sdiv3;;
-            v_uint16 vd0, vd1, vd2;
+            v_uint16 vd0, vd1;
             v_expand(v, vd0, vd1);
             v_int32 vq0, vq1, vq2, vq3;
             v_expand(v_reinterpret_as_s16(vd0), vq0, vq1);
@@ -150,7 +146,7 @@ struct RGB2HSV_b
 
             // hdiv = hdiv_table[diff]
             v_int32 hdiv0, hdiv1, hdiv2, hdiv3;
-            v_uint16 diffd0, diffd1, diffd2;
+            v_uint16 diffd0, diffd1;
             v_expand(diff, diffd0, diffd1);
             v_int32 diffq0, diffq1, diffq2, diffq3;
             v_expand(v_reinterpret_as_s16(diffd0), diffq0, diffq1);
@@ -274,7 +270,7 @@ struct RGB2HSV_f
     : srccn(_srccn), blueIdx(_blueIdx), hrange(_hrange)
     { }
 
-    #if CV_SIMD || CV_SIMD_SCALABLE
+    #if (CV_SIMD || CV_SIMD_SCALABLE)
     inline void process(const v_float32& v_r, const v_float32& v_g, const v_float32& v_b,
                         v_float32& v_h, v_float32& v_s, v_float32& v_v,
                         float hscale) const
@@ -308,10 +304,19 @@ struct RGB2HSV_f
         float hscale = hrange*(1.f/360.f);
         n *= 3;
 
-#if CV_SIMD || CV_SIMD_SCALABLE
+#if (CV_SIMD || CV_SIMD_SCALABLE)
         const int vsize = VTraits<v_float32>::vlanes();
-        for ( ; i <= n - 3*vsize; i += 3*vsize, src += scn * vsize)
+        const float* const src0 = src;
+        for ( ; i < n; i += 3*vsize, src += scn * vsize)
         {
+            if ( i > n - 3*vsize ) {
+                if (i == 0 || src0 == dst) {
+                    break;
+                }
+                int backup = (i - (n - 3*vsize)) / 3;
+                i = n - 3*vsize;
+                src -= backup * scn;
+            }
             v_float32 r, g, b, a;
             if(scn == 4)
             {
@@ -323,7 +328,7 @@ struct RGB2HSV_f
             }
 
             if(bidx)
-                swap(b, r);
+                v_swap(b, r);
 
             v_float32 h, s, v;
             process(b, g, r, h, s, v, hscale);
@@ -368,7 +373,7 @@ struct RGB2HSV_f
 };
 
 
-#if CV_SIMD || CV_SIMD_SCALABLE
+#if (CV_SIMD || CV_SIMD_SCALABLE)
 inline void HSV2RGB_simd(const v_float32& h, const v_float32& s, const v_float32& v,
                          v_float32& b, v_float32& g, v_float32& r, float hscale)
 {
@@ -420,6 +425,14 @@ inline void HSV2RGB_simd(const v_float32& h, const v_float32& s, const v_float32
 }
 #endif
 
+// Compute the sector and the new H for HSV and HLS 2 RGB conversions.
+inline void ComputeSectorAndClampedH(float& h, int &sector) {
+    sector = cvFloor(h);
+    h -= sector;
+    sector %= 6;
+    sector += sector < 0 ? 6 : 0;
+}
+
 
 inline void HSV2RGB_native(float h, float s, float v,
                            float& b, float& g, float& r,
@@ -434,14 +447,7 @@ inline void HSV2RGB_native(float h, float s, float v,
         float tab[4];
         int sector;
         h *= hscale;
-        h = fmod(h, 6.f);
-        sector = cvFloor(h);
-        h -= sector;
-        if( (unsigned)sector >= 6u )
-        {
-            sector = 0;
-            h = 0.f;
-        }
+        ComputeSectorAndClampedH(h, sector);
 
         tab[0] = v;
         tab[1] = v*(1.f - s);
@@ -472,18 +478,27 @@ struct HSV2RGB_f
         float hs = hscale;
         n *= 3;
 
-#if CV_SIMD || CV_SIMD_SCALABLE
+#if (CV_SIMD || CV_SIMD_SCALABLE)
         const int vsize = VTraits<v_float32>::vlanes();
         v_float32 valpha = vx_setall_f32(alpha);
-        for (; i <= n - vsize*3; i += vsize*3, dst += dcn * vsize)
+        float* const dst0 = dst;
+        for (; i < n; i += vsize*3, dst += dcn * vsize)
         {
+            if ( i > n - vsize*3 ) {
+                if (i == 0 || src == dst0) {
+                    break;
+                }
+                int backup = (i - (n - vsize*3)) / 3;
+                i = n - vsize*3;
+                dst -= backup * dcn;
+            }
             v_float32 h, s, v, b, g, r;
             v_load_deinterleave(src + i, h, s, v);
 
             HSV2RGB_simd(h, s, v, b, g, r, hs);
 
             if(bidx)
-                swap(b, r);
+                v_swap(b, r);
 
             if(dcn == 4)
             {
@@ -529,7 +544,7 @@ struct HSV2RGB_b
         int j = 0, dcn = dstcn;
         uchar alpha = ColorChannel<uchar>::max();
 
-#if CV_SIMD || CV_SIMD_SCALABLE
+#if (CV_SIMD || CV_SIMD_SCALABLE)
         const int vsize = VTraits<v_float32>::vlanes();
 
         for (j = 0; j <= (n - vsize*4) * 3; j += 3 * 4 * vsize, dst += dcn * 4 * vsize)
@@ -678,7 +693,7 @@ struct RGB2HLS_f
     {
     }
 
-#if CV_SIMD || CV_SIMD_SCALABLE
+#if (CV_SIMD || CV_SIMD_SCALABLE)
     inline void process(const v_float32& r, const v_float32& g, const v_float32& b,
                         const v_float32& vhscale,
                         v_float32& h, v_float32& l, v_float32& s) const
@@ -717,13 +732,22 @@ struct RGB2HLS_f
 
         int i = 0, bidx = blueIdx, scn = srccn;
 
-#if CV_SIMD || CV_SIMD_SCALABLE
+#if (CV_SIMD || CV_SIMD_SCALABLE)
         const int vsize = VTraits<v_float32>::vlanes();
         v_float32 vhscale = vx_setall_f32(hscale);
 
-        for ( ; i <= n - vsize;
+        for ( ; i < n;
               i += vsize, src += scn * vsize, dst += 3 * vsize)
         {
+            if ( i > n - vsize ) {
+                if (i == 0 || src == dst) {
+                    break;
+                }
+                int backup = i - (n - vsize);
+                i = n - vsize;
+                src -= backup * scn;
+                dst -= backup * 3;
+            }
             v_float32 r, g, b, h, l, s;
 
             if(scn == 4)
@@ -737,7 +761,7 @@ struct RGB2HLS_f
             }
 
             if(bidx)
-                swap(r, b);
+                v_swap(r, b);
 
             process(r, g, b, vhscale, h, l, s);
 
@@ -801,29 +825,28 @@ struct RGB2HLS_b
 
         int scn = srccn;
 
-#if CV_SIMD || CV_SIMD_SCALABLE
+#if (CV_SIMD || CV_SIMD_SCALABLE)
         float CV_DECL_ALIGNED(CV_SIMD_WIDTH) buf[bufChannels*BLOCK_SIZE];
 #else
         float CV_DECL_ALIGNED(16) buf[bufChannels*BLOCK_SIZE];
 #endif
 
-#if CV_SIMD || CV_SIMD_SCALABLE
+#if (CV_SIMD || CV_SIMD_SCALABLE)
         static const int fsize = VTraits<v_float32>::vlanes();
         //TODO: fix that when v_interleave is available
         float CV_DECL_ALIGNED(CV_SIMD_WIDTH) interTmpM[VTraits<v_float32>::max_nlanes*3];
         v_store_interleave(interTmpM, vx_setall_f32(1.f), vx_setall_f32(255.f), vx_setall_f32(255.f));
-        v_float32 mhls0, mhls1, mhls2, mhls3;
+        v_float32 mhls0, mhls1, mhls2;
         mhls0 = vx_load_aligned(interTmpM);
         mhls1 = vx_load_aligned(interTmpM + fsize);
         mhls2 = vx_load_aligned(interTmpM + 2*fsize);
-        mhls3 = vx_load_aligned(interTmpM + 3*fsize);
 #endif
 
         for(int i = 0; i < n; i += BLOCK_SIZE, dst += BLOCK_SIZE*3 )
         {
             int dn = std::min(n - i, (int)BLOCK_SIZE);
 
-#if CV_SIMD || CV_SIMD_SCALABLE
+#if (CV_SIMD || CV_SIMD_SCALABLE)
             v_float32 v255inv = vx_setall_f32(1.f/255.f);
             if (scn == 3)
             {
@@ -850,7 +873,7 @@ struct RGB2HLS_b
                 for ( ; j <= dn*bufChannels - nBlock*bufChannels;
                       j += nBlock*bufChannels, src += nBlock*4)
                 {
-                    v_uint8 rgb0, rgb1, rgb2, rgb3, dummy;
+                    v_uint8 rgb0, rgb1, rgb2, dummy;
                     v_load_deinterleave(src, rgb0, rgb1, rgb2, dummy);
 
                     v_uint16 d0,d1,d2,d3,d4,d5;
@@ -902,7 +925,7 @@ struct RGB2HLS_b
             cvt(buf, buf, dn);
 
             int j = 0;
-#if CV_SIMD || CV_SIMD_SCALABLE
+#if (CV_SIMD || CV_SIMD_SCALABLE)
             for( ; j <= dn*3 - fsize*3*4; j += fsize*3*4)
             {
                 v_float32 f0,f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11;
@@ -973,7 +996,7 @@ struct HLS2RGB_f
     : dstcn(_dstcn), blueIdx(_blueIdx), hscale(6.f/_hrange)
     { }
 
-#if CV_SIMD || CV_SIMD_SCALABLE
+#if (CV_SIMD || CV_SIMD_SCALABLE)
     inline void process(const v_float32& h, const v_float32& l, const v_float32& s,
                         v_float32& b, v_float32& g, v_float32& r) const
     {
@@ -1016,17 +1039,26 @@ struct HLS2RGB_f
         int i = 0, bidx = blueIdx, dcn = dstcn;
         float alpha = ColorChannel<float>::max();
 
-#if CV_SIMD || CV_SIMD_SCALABLE
+#if (CV_SIMD || CV_SIMD_SCALABLE)
         static const int vsize = VTraits<v_float32>::vlanes();
-        for (; i <= n - vsize; i += vsize, src += 3*vsize, dst += dcn*vsize)
+        for (; i < n; i += vsize, src += 3*vsize, dst += dcn*vsize)
         {
+            if ( i > n - vsize ) {
+                if (i == 0 || src == dst) {
+                    break;
+                }
+                int backup = i - (n - vsize);
+                i = n - vsize;
+                src -= backup * 3;
+                dst -= backup * dcn;
+            }
             v_float32 h, l, s, r, g, b;
             v_load_deinterleave(src, h, l, s);
 
             process(h, l, s, b, g, r);
 
             if(bidx)
-                swap(b, r);
+                v_swap(b, r);
 
             if(dcn == 3)
             {
@@ -1058,13 +1090,7 @@ struct HLS2RGB_f
                 float p1 = 2*l - p2;
 
                 h *= hscale;
-                // We need both loops to clamp (e.g. for h == -1e-40).
-                while( h < 0 ) h += 6;
-                while( h >= 6 ) h -= 6;
-
-                CV_DbgAssert( 0 <= h && h < 6 );
-                sector = cvFloor(h);
-                h -= sector;
+                ComputeSectorAndClampedH(h, sector);
 
                 tab[0] = p2;
                 tab[1] = p1;
@@ -1105,13 +1131,13 @@ struct HLS2RGB_b
         int i, j, dcn = dstcn;
         uchar alpha = ColorChannel<uchar>::max();
 
-#if CV_SIMD || CV_SIMD_SCALABLE
+#if (CV_SIMD || CV_SIMD_SCALABLE)
         float CV_DECL_ALIGNED(CV_SIMD_WIDTH) buf[bufChannels*BLOCK_SIZE];
 #else
         float CV_DECL_ALIGNED(16) buf[bufChannels*BLOCK_SIZE];
 #endif
 
-#if CV_SIMD || CV_SIMD_SCALABLE
+#if (CV_SIMD || CV_SIMD_SCALABLE)
         static const int fsize = VTraits<v_float32>::vlanes();
         //TODO: fix that when v_interleave is available
         float CV_DECL_ALIGNED(CV_SIMD_WIDTH) interTmpM[VTraits<v_float32>::max_nlanes*3];
@@ -1128,7 +1154,7 @@ struct HLS2RGB_b
             int dn = std::min(n - i, (int)BLOCK_SIZE);
             j = 0;
 
-#if CV_SIMD || CV_SIMD_SCALABLE
+#if (CV_SIMD || CV_SIMD_SCALABLE)
             for( ; j <= dn*3 - 3*4*fsize; j += 3*4*fsize)
             {
                 // 3x uchar -> 3*4 float
@@ -1185,7 +1211,7 @@ struct HLS2RGB_b
             }
             cvt(buf, buf, dn);
 
-#if CV_SIMD || CV_SIMD_SCALABLE
+#if (CV_SIMD || CV_SIMD_SCALABLE)
             v_float32 v255 = vx_setall_f32(255.f);
             if(dcn == 3)
             {

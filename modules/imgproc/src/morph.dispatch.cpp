@@ -113,21 +113,22 @@ Ptr<FilterEngine> createMorphologyFilter(
             borderValue == morphologyDefaultBorderValue() )
     {
         int depth = CV_MAT_DEPTH(type);
-        CV_Assert( depth == CV_8U || depth == CV_16U || depth == CV_16S ||
+        CV_Assert( depth == CV_8U || depth == CV_Bool || depth == CV_16U || depth == CV_16S ||
                    depth == CV_32F || depth == CV_64F );
         if( op == MORPH_ERODE )
             borderValue = Scalar::all( depth == CV_8U ? (double)UCHAR_MAX :
+                                       depth == CV_Bool ? 1. :
                                        depth == CV_16U ? (double)USHRT_MAX :
                                        depth == CV_16S ? (double)SHRT_MAX :
                                        depth == CV_32F ? (double)FLT_MAX : DBL_MAX);
         else
-            borderValue = Scalar::all( depth == CV_8U || depth == CV_16U ?
+            borderValue = Scalar::all( depth == CV_8U || depth == CV_Bool || depth == CV_16U ?
                                            0. :
                                        depth == CV_16S ? (double)SHRT_MIN :
                                        depth == CV_32F ? (double)-FLT_MAX : -DBL_MAX);
     }
 
-    return makePtr<FilterEngine>(filter2D, rowFilter, columnFilter,
+    return makePtr<FilterEngine>(filter2D, rowFilter, columnFilter, Ptr<BaseRowColumnFilter>(),
                                  type, type, type, _rowBorderType, _columnBorderType, borderValue );
 }
 
@@ -138,7 +139,7 @@ Mat getStructuringElement(int shape, Size ksize, Point anchor)
     int r = 0, c = 0;
     double inv_r2 = 0;
 
-    CV_Assert( shape == MORPH_RECT || shape == MORPH_CROSS || shape == MORPH_ELLIPSE );
+    CV_Assert( shape == MORPH_RECT || shape == MORPH_CROSS || shape == MORPH_ELLIPSE || shape == MORPH_DIAMOND );
 
     anchor = normalizeAnchor(anchor, ksize);
 
@@ -150,6 +151,11 @@ Mat getStructuringElement(int shape, Size ksize, Point anchor)
         r = ksize.height/2;
         c = ksize.width/2;
         inv_r2 = r ? 1./((double)r*r) : 0;
+    }
+    else if( shape == MORPH_DIAMOND )
+    {
+        r = ksize.height/2;
+        c = ksize.width/2;
     }
 
     Mat elem(ksize, CV_8U);
@@ -163,6 +169,16 @@ Mat getStructuringElement(int shape, Size ksize, Point anchor)
             j2 = ksize.width;
         else if( shape == MORPH_CROSS )
             j1 = anchor.x, j2 = j1 + 1;
+        else if( shape == MORPH_DIAMOND )
+        {
+            int dy = std::abs(i - r);
+            if( dy <= r )
+            {
+                int dx = r - dy;
+                j1 = std::max( c - dx, 0 );
+                j2 = std::min( c + dx + 1, ksize.width );
+            }
+        }
         else
         {
             int dy = i - r;
@@ -197,14 +213,34 @@ static bool halMorph(int op, int src_type, int dst_type,
               int kernel_width, int kernel_height, int anchor_x, int anchor_y,
               int borderType, const double borderValue[4], int iterations, bool isSubmatrix)
 {
+    // Prioritize stateless implementation
+    int res = cv_hal_morph_stateless(op, src_data, src_step, src_type, dst_data, dst_step, dst_type, width, height,
+                                     roi_width, roi_height, roi_x, roi_y, roi_width2, roi_height2, roi_x2, roi_y2,
+                                     kernel_data, kernel_step, kernel_type, kernel_width, kernel_height, anchor_x, anchor_y,
+                                     borderType, borderValue, iterations, isSubmatrix, src_data == dst_data);
+    if (res == CV_HAL_ERROR_OK)
+    {
+        return true;
+    } else if (res != CV_HAL_ERROR_NOT_IMPLEMENTED)
+    {
+        CV_Error_(cv::Error::StsInternal,
+                  ("HAL implementation morph_stateless ==> " CVAUX_STR(cv_hal_morph_stateless) " returned %d (0x%08x)", res, res));
+    }
+
     cvhalFilter2D * ctx;
-    int res = cv_hal_morphInit(&ctx, op, src_type, dst_type, width, height,
+    res = cv_hal_morphInit(&ctx, op, src_type, dst_type, width, height,
                                kernel_type, kernel_data, kernel_step, kernel_width, kernel_height,
                                anchor_x, anchor_y,
                                borderType, borderValue,
                                iterations, isSubmatrix, src_data == dst_data);
-    if (res != CV_HAL_ERROR_OK)
+    if (res == CV_HAL_ERROR_NOT_IMPLEMENTED)
+    {
         return false;
+    } else if (res != CV_HAL_ERROR_OK)
+    {
+        CV_Error_(cv::Error::StsInternal,
+                  ("HAL implementation morphInit ==> " CVAUX_STR(cv_hal_morphInit) " returned %d (0x%08x)", res, res));
+    }
 
     res = cv_hal_morph(ctx, src_data, src_step, dst_data, dst_step, width, height,
                        roi_width, roi_height,
@@ -212,10 +248,19 @@ static bool halMorph(int op, int src_type, int dst_type,
                        roi_width2, roi_height2,
                        roi_x2, roi_y2);
     bool success = (res == CV_HAL_ERROR_OK);
+    if (res != CV_HAL_ERROR_OK && res != CV_HAL_ERROR_NOT_IMPLEMENTED )
+    {
+        CV_Error_(cv::Error::StsInternal,
+                  ("HAL implementation morph ==> " CVAUX_STR(cv_hal_morph) " returned %d (0x%08x)", res, res));
+    }
 
     res = cv_hal_morphFree(ctx);
-    if (res != CV_HAL_ERROR_OK)
-        return false;
+    success &= (res == CV_HAL_ERROR_OK);
+    if (res != CV_HAL_ERROR_OK && res != CV_HAL_ERROR_NOT_IMPLEMENTED )
+    {
+        CV_Error_(cv::Error::StsInternal,
+                  ("HAL implementation morphFree ==> " CVAUX_STR(cv_hal_morphFree) " returned %d (0x%08x)", res, res));
+    }
 
     return success;
 }
@@ -617,7 +662,7 @@ static bool ocl_morphSmall( InputArray _src, OutputArray _dst, InputArray _kerne
         wdepth = CV_32S;
         wtype = CV_MAKETYPE(wdepth, cn);
     }
-    char cvt[2][40];
+    char cvt[2][50];
 
     const char * const borderMap[] = { "BORDER_CONSTANT", "BORDER_REPLICATE",
                                        "BORDER_REFLECT", 0, "BORDER_REFLECT_101" };
@@ -692,8 +737,8 @@ static bool ocl_morphSmall( InputArray _src, OutputArray _dst, InputArray _kerne
             ocl::typeToStr(type), ocl::typeToStr(depth),
             haveExtraMat ? ocl::typeToStr(wtype):"srcT",//to prevent overflow - WT
             haveExtraMat ? ocl::typeToStr(wdepth):"srcT1",//to prevent overflow - WT1
-            haveExtraMat ? ocl::convertTypeStr(depth, wdepth, cn, cvt[0]) : "noconvert",//to prevent overflow - src to WT
-            haveExtraMat ? ocl::convertTypeStr(wdepth, depth, cn, cvt[1]) : "noconvert",//to prevent overflow - WT to dst
+            haveExtraMat ? ocl::convertTypeStr(depth, wdepth, cn, cvt[0], sizeof(cvt[0])) : "noconvert",//to prevent overflow - src to WT
+            haveExtraMat ? ocl::convertTypeStr(wdepth, depth, cn, cvt[1], sizeof(cvt[1])) : "noconvert",//to prevent overflow - WT to dst
             ocl::typeToStr(CV_MAKE_TYPE(haveExtraMat ? wdepth : depth, pxLoadVecSize)), //PX_LOAD_FLOAT_VEC_CONV
             processing.c_str(), op2str[op],
             actual_op == op ? "" : cv::format(" -D %s", op2str[actual_op]).c_str());
@@ -753,7 +798,8 @@ static bool ocl_morphOp(InputArray _src, OutputArray _dst, InputArray _kernel,
     Size ksize = !kernel.empty() ? kernel.size() : Size(3, 3), ssize = _src.size();
 
     bool doubleSupport = dev.doubleFPConfig() > 0;
-    if ((depth == CV_64F && !doubleSupport) || borderType != BORDER_CONSTANT)
+    // ocl::typeToStr() has no mapping for CV_Bool, so fall back to the CPU path
+    if ((depth == CV_64F && !doubleSupport) || borderType != BORDER_CONSTANT || depth == CV_Bool)
         return false;
 
     bool haveExtraMat = !_extraMat.empty();
@@ -843,7 +889,7 @@ static bool ocl_morphOp(InputArray _src, OutputArray _dst, InputArray _kernel,
     if (actual_op < 0)
         actual_op = op;
 
-    std::vector<ocl::Kernel> kernels(iterations);
+    AutoBuffer<ocl::Kernel> kernels(iterations);
     for (int i = 0; i < iterations; i++)
     {
         int current_op = iterations == i + 1 ? actual_op : op;
@@ -853,8 +899,8 @@ static bool ocl_morphOp(InputArray _src, OutputArray _dst, InputArray _kernel,
                                      anchor.x, anchor.y, (int)localThreads[0], (int)localThreads[1], op2str[op],
                                      doubleSupport ? " -D DOUBLE_SUPPORT" : "", processing.c_str(),
                                      ocl::typeToStr(type), depth, cn, ocl::typeToStr(depth),
-                                     ocl::convertTypeStr(depth, wdepth, cn, cvt[0]),
-                                     ocl::convertTypeStr(wdepth, depth, cn, cvt[1]),
+                                     ocl::convertTypeStr(depth, wdepth, cn, cvt[0], sizeof(cvt[0])),
+                                     ocl::convertTypeStr(wdepth, depth, cn, cvt[1], sizeof(cvt[1])),
                                      ocl::typeToStr(CV_MAKE_TYPE(depth, scalarcn)),
                                      current_op == op ? "" : cv::format(" -D %s", op2str[current_op]).c_str());
 
@@ -1076,7 +1122,7 @@ static bool ocl_morphologyEx(InputArray _src, OutputArray _dst, int op,
             return false;
         break;
     default:
-        CV_Error( CV_StsBadArg, "unknown morphological operation" );
+        CV_Error( cv::Error::StsBadArg, "unknown morphological operation" );
     }
 
     return true;
@@ -1249,7 +1295,7 @@ void morphologyEx( InputArray _src, OutputArray _dst, int op,
         }
         break;
     default:
-        CV_Error( CV_StsBadArg, "unknown morphological operation" );
+        CV_Error( cv::Error::StsBadArg, "unknown morphological operation" );
     }
 }
 

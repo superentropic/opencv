@@ -107,6 +107,12 @@ public:
         writeScalar( key, fs::itoa( value, buf, 10 ));
     }
 
+    void write(const char* key, int64_t value)
+    {
+        char buf[128];
+        writeScalar( key, fs::itoa( value, buf, 10, true ));
+    }
+
     void write( const char* key, double value )
     {
         char buf[128];
@@ -152,7 +158,7 @@ public:
                         *data++ = 't';
                     else
                     {
-                        sprintf( data, "x%02x", c );
+                        snprintf( data, sizeof(buf) - (data - buf), "x%02x", c );
                         data += 3;
                     }
                 }
@@ -426,12 +432,13 @@ public:
             CV_PARSE_ERROR_CPP( "Missing \':\'" );
 
         saveptr = endptr + 1;
+        if( endptr == ptr )
+            CV_PARSE_ERROR_CPP( "An empty key" );
+
         do c = *--endptr;
         while( c == ' ' );
 
         ++endptr;
-        if( endptr == ptr )
-            CV_PARSE_ERROR_CPP( "An empty key" );
 
         value_placeholder = fs->addNode(map_node, std::string(ptr, endptr - ptr), FileNode::NONE);
         ptr = saveptr;
@@ -439,10 +446,13 @@ public:
         return ptr;
     }
 
-    char* parseValue( char* ptr, FileNode& node, int min_indent, bool is_parent_flow )
+    char* parseValue( char* ptr, FileNode& node, int min_indent, bool is_parent_flow, int depth = 0 )
     {
         if (!ptr)
             CV_PARSE_ERROR_CPP("Invalid input");
+
+        if( depth > CV_PERSISTENCE_MAX_DEPTH )
+            CV_PARSE_ERROR_CPP("Too many nested collections");
 
         char* endptr = 0;
         char c = ptr[0], d = ptr[1];
@@ -558,7 +568,7 @@ public:
             endptr = ptr + (c == '-' || c == '+');
             while( cv_isdigit(*endptr) )
                 endptr++;
-            if( *endptr == '.' || *endptr == 'e' )
+            if( *endptr == '.' || *endptr == 'e' || *endptr == 'E' )
             {
             force_real:
                 double fval = fs->strtod( ptr, &endptr );
@@ -567,7 +577,7 @@ public:
             else
             {
             force_int:
-                int ival = (int)strtol( ptr, &endptr, 0 );
+                int64_t ival = fs::strToInt64( ptr, &endptr );
                 node.setValue(FileNode::INT, &ival);
             }
 
@@ -688,7 +698,7 @@ public:
                         break;
                     elem = fs->addNode(node, std::string(), FileNode::NONE);
                 }
-                ptr = parseValue( ptr, elem, new_min_indent, true );
+                ptr = parseValue( ptr, elem, new_min_indent, true, depth + 1 );
             }
             fs->finalizeCollection(node);
         }
@@ -721,10 +731,30 @@ public:
                 if( is_parent_flow || c != ':' )
                 {
                     char* str_end = endptr;
-                    // strip spaces in the end of string
                     do c = *--str_end;
                     while( str_end > ptr && c == ' ' );
                     str_end++;
+                    if ((fs->getFormat() & FileStorage::FORMAT_MASK) != FileStorage::FORMAT_YAML_1_0)
+                    {
+                        size_t llen = str_end - ptr;
+                        if (llen == 4 && memcmp(ptr, "true", 4) == 0) {
+                            int64_t ival = 1;
+                            node.setValue(FileNode::INT, &ival);
+                            ptr = endptr;
+                            return ptr;
+                        }
+                        else if (llen == 5 && memcmp(ptr, "false", 5) == 0) {
+                            int64_t ival = 0;
+                            node.setValue(FileNode::INT, &ival);
+                            ptr = endptr;
+                            return ptr;
+                        }
+                        else if (llen == 4 && memcmp(ptr, "null", 4) == 0) {
+                            ptr = endptr;
+                            return ptr;
+                        }
+                    }
+
                     node.setValue(FileNode::STRING, ptr, (int)(str_end - ptr));
                     ptr = endptr;
                     return ptr;
@@ -754,7 +784,7 @@ public:
                     elem = fs->addNode(node, std::string(), FileNode::NONE);
                 }
                 ptr = skipSpaces( ptr, indent + 1, INT_MAX );
-                ptr = parseValue( ptr, elem, indent + 1, false );
+                ptr = parseValue( ptr, elem, indent + 1, false, depth + 1 );
                 ptr = skipSpaces( ptr, 0, INT_MAX );
                 if( ptr - fs->bufferStart() != indent )
                 {
@@ -799,7 +829,10 @@ public:
                     if( memcmp( ptr, "%YAML", 5 ) == 0 &&
                         memcmp( ptr, "%YAML:1.", 8 ) != 0 &&
                         memcmp( ptr, "%YAML 1.", 8 ) != 0)
-                        CV_PARSE_ERROR_CPP( "Unsupported YAML version (it must be 1.x)" );
+                    {
+                        if ((fs->getFormat() & FileStorage::FORMAT_MASK) == FileStorage::FORMAT_YAML_1_0)
+                            CV_PARSE_ERROR_CPP( "Unsupported YAML version (it must be 1.x)" );
+                    }
                     *ptr = '\0';
                 }
                 else if( *ptr == '-' )

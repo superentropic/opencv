@@ -58,14 +58,17 @@
 #ifdef HAVE_OPENCV_CALIB
 #include "opencv2/calib.hpp"
 #endif
-#ifdef HAVE_OPENCV_FEATURES2D
-#include "opencv2/features2d.hpp"
+#ifdef HAVE_OPENCV_FEATURES
+#include "opencv2/features.hpp"
 #endif
 #ifdef HAVE_OPENCV_DNN
 #include "opencv2/dnn.hpp"
 #endif
 #ifdef HAVE_OPENCV_FLANN
 #include "opencv2/flann.hpp"
+#endif
+#ifdef HAVE_OPENCV_GEOMETRY
+#include "opencv2/geometry.hpp"
 #endif
 #ifdef HAVE_OPENCV_HIGHGUI
 #include "opencv2/highgui.hpp"
@@ -75,9 +78,6 @@
 #endif
 #ifdef HAVE_OPENCV_IMGPROC
 #include "opencv2/imgproc.hpp"
-#endif
-#ifdef HAVE_OPENCV_ML
-#include "opencv2/ml.hpp"
 #endif
 #ifdef HAVE_OPENCV_OBJDETECT
 #include "opencv2/objdetect.hpp"

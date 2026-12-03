@@ -11,6 +11,7 @@
 #include "memory.hpp"
 
 #include "../cuda4dnn/csl/pointer.hpp"
+#include "opencv2/core/cuda/cuda_compat.hpp"
 
 #include <type_traits>
 
@@ -34,9 +35,11 @@ namespace cv { namespace dnn { namespace cuda4dnn { namespace csl { namespace de
      * v_store(output_vPtr, vec);
      */
 
+    using cv::cuda::device::compat::ulonglong4Compat;
+
     namespace detail {
         template <size_type N> struct raw_type_ { };
-        template <> struct raw_type_<256> { typedef ulonglong4 type; };
+        template <> struct raw_type_<256> { typedef ulonglong4Compat type; };
         template <> struct raw_type_<128> { typedef uint4 type; };
         template <> struct raw_type_<64> { typedef uint2 type; };
         template <> struct raw_type_<32> { typedef uint1 type; };
@@ -114,6 +117,11 @@ namespace cv { namespace dnn { namespace cuda4dnn { namespace csl { namespace de
 
     template <class T, size_type N>
     using get_vector_type_t = typename get_vector_type<T, N>::type;
+
+    template <class T, int vec_size>
+    struct alignas(sizeof(T) * vec_size) aligned_vector {
+        T val[vec_size];
+    };
 
 }}}}} /* namespace cv::dnn::cuda4dnn::csl::device */
 

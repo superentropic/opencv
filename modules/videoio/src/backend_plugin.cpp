@@ -145,7 +145,6 @@ protected:
 
     bool checkCompatibility(const OpenCV_API_Header& api_header, unsigned int abi_version, unsigned int api_version, bool checkMinorOpenCVVersion)
     {
-#if 0  // FIXIT: OpenCV 5.0
         if (api_header.opencv_version_major != CV_VERSION_MAJOR)
         {
             CV_LOG_ERROR(NULL, "Video I/O: wrong OpenCV major version used by plugin '" << api_header.api_description << "': " <<
@@ -162,9 +161,6 @@ protected:
                 cv::format("%d.%d, OpenCV version is '" CV_VERSION "'", api_header.opencv_version_major, api_header.opencv_version_minor))
             return false;
         }
-#else
-        CV_UNUSED(checkMinorOpenCVVersion);
-#endif
         CV_LOG_INFO(NULL, "Video I/O: initialized '" << api_header.api_description << "': built with "
             << cv::format("OpenCV %d.%d (ABI/API = %d/%d)",
                  api_header.opencv_version_major, api_header.opencv_version_minor,
@@ -212,8 +208,10 @@ public:
     Ptr<IVideoCapture> createCapture(int camera, const VideoCaptureParameters& params) const CV_OVERRIDE;
     Ptr<IVideoCapture> createCapture(const std::string &filename) const;
     Ptr<IVideoCapture> createCapture(const std::string &filename, const VideoCaptureParameters& params) const CV_OVERRIDE;
+    Ptr<IVideoCapture> createCapture(const Ptr<IStreamReader>& stream, const VideoCaptureParameters& params) const CV_OVERRIDE;
     Ptr<IVideoWriter> createWriter(const std::string& filename, int fourcc, double fps,
                                    const cv::Size& sz, const VideoWriterParameters& params) const CV_OVERRIDE;
+    std::vector<VideoDeviceInfo> enumerateDevices() const CV_OVERRIDE;
 
     std::string getCapturePluginVersion(CV_OUT int& version_ABI, CV_OUT int& version_API)
     {
@@ -336,16 +334,14 @@ std::vector<FileSystemPath_t> getPluginCandidates(const std::string& baseName)
     std::vector<FileSystemPath_t> results;
 #ifdef _WIN32
     FileSystemPath_t moduleName = toFileSystemPath(libraryPrefix() + "opencv_videoio_" + baseName_l + librarySuffix());
-#ifndef WINRT
     if (baseName_u == "FFMPEG")  // backward compatibility
     {
-        const wchar_t* ffmpeg_env_path = _wgetenv(L"OPENCV_FFMPEG_DLL_DIR");
-        if (ffmpeg_env_path)
+        const std::string ffmpeg_env_path = cv::utils::getConfigurationParameterString("OPENCV_FFMPEG_DLL_DIR");
+        if (!ffmpeg_env_path.empty())
         {
-            results.push_back(FileSystemPath_t(ffmpeg_env_path) + L"\\" + moduleName);
+            results.push_back(toFileSystemPath(ffmpeg_env_path + "\\" + toPrintablePath(moduleName)));
         }
     }
-#endif
     if (plugin_expr != default_expr)
     {
         moduleName = toFileSystemPath(plugin_expr);
@@ -453,16 +449,52 @@ class PluginCapture : public cv::IVideoCapture
 {
     const OpenCV_VideoIO_Capture_Plugin_API* plugin_api_;
     CvPluginCapture capture_;
+    Ptr<IStreamReader> readStream_;
 
 public:
     static
     Ptr<PluginCapture> create(const OpenCV_VideoIO_Capture_Plugin_API* plugin_api,
-            const std::string &filename, int camera, const VideoCaptureParameters& params)
+            const std::string &filename, const Ptr<IStreamReader>& stream, int camera, const VideoCaptureParameters& params)
     {
         CV_Assert(plugin_api);
         CV_Assert(plugin_api->v0.Capture_release);
 
         CvPluginCapture capture = NULL;
+        if (stream && plugin_api->api_header.api_version >= 2 && plugin_api->v2.Capture_open_stream)
+        {
+            std::vector<int> vint_params = params.getIntVector();
+            int* c_params = vint_params.data();
+            unsigned n_params = (unsigned)(vint_params.size() / 2);
+
+            if (CV_ERROR_OK == plugin_api->v2.Capture_open_stream(
+                stream.get(),
+                [](void* opaque, char* buffer, long long size) -> long long {
+                    CV_LOG_VERBOSE(NULL, 0, "IStreamReader::read(" << size << ")...");
+                    auto is = reinterpret_cast<IStreamReader*>(opaque);
+                    try {
+                        return is->read(buffer, size);
+                    } catch (...) {
+                        CV_LOG_WARNING(NULL, "IStreamReader::read(" << size << ") failed");
+                        return 0;
+                    }
+                },
+                [](void* opaque, long long offset, int way) -> long long {
+                    CV_LOG_VERBOSE(NULL, 0, "IStreamReader::seek(" << offset << ", way=" << way << ")...");
+                    auto is = reinterpret_cast<IStreamReader*>(opaque);
+                    try {
+                        return is->seek(offset, way);
+                    } catch (...) {
+                        CV_LOG_WARNING(NULL, "IStreamReader::seek(" << offset << ", way=" << way << ") failed");
+                        return -1;
+                    }
+                }, c_params, n_params, &capture))
+            {
+                CV_Assert(capture);
+                return makePtr<PluginCapture>(plugin_api, capture, stream);
+            }
+        }
+        else if (stream)
+            return Ptr<PluginCapture>();
 
         if (plugin_api->api_header.api_version >= 1 && plugin_api->v1.Capture_open_with_params)
         {
@@ -494,8 +526,8 @@ public:
         return Ptr<PluginCapture>();
     }
 
-    PluginCapture(const OpenCV_VideoIO_Capture_Plugin_API* plugin_api, CvPluginCapture capture)
-        : plugin_api_(plugin_api), capture_(capture)
+    PluginCapture(const OpenCV_VideoIO_Capture_Plugin_API* plugin_api, CvPluginCapture capture, const Ptr<IStreamReader>& readStream = Ptr<IStreamReader>())
+        : plugin_api_(plugin_api), capture_(capture), readStream_(readStream)
     {
         CV_Assert(plugin_api_); CV_Assert(capture_);
     }
@@ -509,10 +541,10 @@ public:
     }
     double getProperty(int prop) const CV_OVERRIDE
     {
-        double val = -1;
+        double val = CAP_PROP_UNKNOWN;
         if (plugin_api_->v0.Capture_getProperty)
             if (CV_ERROR_OK != plugin_api_->v0.Capture_getProperty(capture_, prop, &val))
-                val = -1;
+                val = CAP_PROP_UNKNOWN;
         return val;
     }
     bool setProperty(int prop, double val) CV_OVERRIDE
@@ -535,6 +567,12 @@ public:
         cv::_OutputArray* dst = static_cast<cv::_OutputArray*>(userdata);
         if (!dst)
             return CV_ERROR_FAIL;
+        int depth = CV_MAT_DEPTH(type);
+        // [TODO] Remove this condition after rebuilding plugins or add a new
+        // version of plugins. Convert type from the old one to the new one (5 bits)
+        if (depth > 7) {
+            type = CV_MAKETYPE((type & 7), (type >> 3) + 1);
+        }
         cv::Mat(cv::Size(width, height), type, (void*)data, step).copyTo(*dst);
         return CV_ERROR_OK;
     }
@@ -627,10 +665,10 @@ public:
     }
     double getProperty(int prop) const CV_OVERRIDE
     {
-        double val = -1;
+        double val = CAP_PROP_UNKNOWN;
         if (plugin_api_->v0.Writer_getProperty)
             if (CV_ERROR_OK != plugin_api_->v0.Writer_getProperty(writer_, prop, &val))
-                val = -1;
+                val = CAP_PROP_UNKNOWN;
         return val;
     }
     bool setProperty(int prop, double val) CV_OVERRIDE
@@ -644,7 +682,7 @@ public:
     {
         return writer_ != NULL;  // TODO always true
     }
-    void write(cv::InputArray arr) CV_OVERRIDE
+    bool write(cv::InputArray arr) CV_OVERRIDE
     {
         cv::Mat img = arr.getMat();
         CV_DbgAssert(writer_);
@@ -652,8 +690,9 @@ public:
         if (CV_ERROR_OK != plugin_api_->v0.Writer_write(writer_, img.data, (int)img.step[0], img.cols, img.rows, img.channels()))
         {
             CV_LOG_DEBUG(NULL, "Video I/O: Can't write frame by plugin '" << plugin_api_->api_header.api_description << "'");
+            return false;
         }
-        // TODO return bool result?
+        return true;
     }
     int getCaptureDomain() const CV_OVERRIDE
     {
@@ -667,7 +706,7 @@ Ptr<IVideoCapture> PluginBackend::createCapture(int camera, const VideoCapturePa
     try
     {
         if (capture_api_)
-            return PluginCapture::create(capture_api_, std::string(), camera, params); //.staticCast<IVideoCapture>();
+            return PluginCapture::create(capture_api_, std::string(), nullptr, camera, params); //.staticCast<IVideoCapture>();
         if (plugin_api_)
         {
             Ptr<IVideoCapture> cap = legacy::PluginCapture::create(plugin_api_, std::string(), camera); //.staticCast<IVideoCapture>();
@@ -691,7 +730,7 @@ Ptr<IVideoCapture> PluginBackend::createCapture(const std::string &filename, con
     try
     {
         if (capture_api_)
-            return PluginCapture::create(capture_api_, filename, 0, params); //.staticCast<IVideoCapture>();
+            return PluginCapture::create(capture_api_, filename, nullptr, 0, params); //.staticCast<IVideoCapture>();
         if (plugin_api_)
         {
             Ptr<IVideoCapture> cap = legacy::PluginCapture::create(plugin_api_, filename, 0); //.staticCast<IVideoCapture>();
@@ -705,6 +744,25 @@ Ptr<IVideoCapture> PluginBackend::createCapture(const std::string &filename, con
     catch (...)
     {
         CV_LOG_DEBUG(NULL, "Video I/O: can't open file capture: " << filename);
+        throw;
+    }
+    return Ptr<IVideoCapture>();
+}
+
+Ptr<IVideoCapture> PluginBackend::createCapture(const Ptr<IStreamReader>& stream, const VideoCaptureParameters& params) const
+{
+    try
+    {
+        if (capture_api_)
+            return PluginCapture::create(capture_api_, std::string(), stream, 0, params); //.staticCast<IVideoCapture>();
+        if (plugin_api_)
+        {
+            CV_Error(Error::StsNotImplemented, "Legacy plugin API for stream capture");
+        }
+    }
+    catch (...)
+    {
+        CV_LOG_DEBUG(NULL, "Video I/O: can't open stream capture");
         throw;
     }
     return Ptr<IVideoCapture>();
@@ -725,6 +783,24 @@ Ptr<IVideoWriter> PluginBackend::createWriter(const std::string& filename, int f
         CV_LOG_DEBUG(NULL, "Video I/O: can't open writer: " << filename);
     }
     return Ptr<IVideoWriter>();
+}
+
+std::vector<VideoDeviceInfo> PluginBackend::enumerateDevices() const
+{
+    std::vector<VideoDeviceInfo> result;
+    if (capture_api_ && capture_api_->api_header.api_version >= 3 && capture_api_->v3.Capture_enumerate_devices)
+    {
+        struct Context { std::vector<VideoDeviceInfo>* devices; VideoCaptureAPIs backend; };
+        Context ctx{ &result, (VideoCaptureAPIs)capture_api_->v0.id };
+        capture_api_->v3.Capture_enumerate_devices(
+            [](int cam_idx, const char* cam_name, void* userdata) -> CvResult
+            {
+                Context* self = static_cast<Context*>(userdata);
+                self->devices->push_back(makeVideoDeviceInfo(cam_idx, self->backend, cam_name ? cam_name : std::string()));
+                return CV_ERROR_OK;
+            }, &ctx);
+    }
+    return result;
 }
 
 #endif  // OPENCV_HAVE_FILESYSTEM_SUPPORT && defined(ENABLE_PLUGINS)

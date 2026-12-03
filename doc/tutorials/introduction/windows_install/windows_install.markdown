@@ -9,6 +9,8 @@ Installation in Windows {#tutorial_windows_install}
 | Original author | Bernát Gábor |
 | Compatibility | OpenCV >= 3.0 |
 
+@tableofcontents
+
 @warning
 This tutorial can contain obsolete information.
 
@@ -22,8 +24,7 @@ best to help you out.
 with the latest Microsoft Visual Studio IDE and do not take advantage of the most advanced
 technologies we integrate into our library. .. _Windows_Install_Prebuild:
 
-Installation by Using the Pre-built Libraries {#tutorial_windows_install_prebuilt}
-=============================================
+## Installation by Using the Pre-built Libraries {#tutorial_windows_install_prebuilt}
 
 -#  Launch a web browser of choice and go to our [page on
     Sourceforge](http://sourceforge.net/projects/opencvlibrary/files/).
@@ -35,8 +36,7 @@ Installation by Using the Pre-built Libraries {#tutorial_windows_install_prebuil
 
 -#  To finalize the installation go to the @ref tutorial_windows_install_path section.
 
-Installation by Using git-bash (version>=2.14.1) and cmake (version >=3.9.1){#tutorial_windows_gitbash_build}
-===============================================================
+## Installation by Using git-bash (version>=2.14.1) and cmake (version >=3.9.1){#tutorial_windows_gitbash_build}
 
 -#  You must download [cmake (version >=3.9.1)](https://cmake.org) and install it. You must add cmake to PATH variable during installation
 
@@ -108,8 +108,7 @@ CMAKE_OPTIONS=(-DBUILD_PERF_TESTS:BOOL=OFF -DBUILD_TESTS:BOOL=OFF -DBUILD_DOCS:B
 -# Next time you run this script, opencv and opencv_contrib will be updated and rebuild
 
 
-Installation by Making Your Own Libraries from the Source Files {#tutorial_windows_install_build}
-===============================================================
+## Installation by Making Your Own Libraries from the Source Files {#tutorial_windows_install_build}
 
 You may find the content of this tutorial also inside the following videos:
 [Part 1](https://www.youtube.com/watch?v=NnovZ1cTlMs) and [Part 2](https://www.youtube.com/watch?v=qGNWMcfWwPU), hosted on YouTube.
@@ -152,14 +151,14 @@ of them, you need to download and install them on your system.
     of color conversion, Haar training and DFT functions of the OpenCV library. Watch out, since
     this is not a free service.
 -   OpenCV offers a somewhat fancier and more useful graphical user interface, than the default one
-    by using the [Qt framework](http://qt.nokia.com/downloads). For a quick overview of what this has to offer, look into the
+    by using the [Qt framework](https://www.qt.io/development/offline-installers). For a quick overview of what this has to offer, look into the
     documentations *highgui* module, under the *Qt New Functions* section. Version 4.6 or later of
     the framework is required.
--   [Eigen](http://eigen.tuxfamily.org/index.php?title=Main_Page#Download) is a C++ template library for linear algebra.
+-   [Eigen](https://gitlab.com/libeigen/eigen/-/releases) is a C++ template library for linear algebra.
 -   The latest [CUDA Toolkit](http://developer.nvidia.com/cuda-downloads) will allow you to use the power lying inside your GPU. This will
     drastically improve performance for some algorithms (e.g the HOG descriptor). Getting more and
     more of our algorithms to work on the GPUs is a constant effort of the OpenCV team.
--   [OpenEXR](http://www.openexr.com/downloads.html) source files are required for the library to work with this high dynamic range (HDR)
+-   [OpenEXR](https://github.com/AcademySoftwareFoundation/openexr/releases) source files are required for the library to work with this high dynamic range (HDR)
     image file format.
 -   The OpenNI Framework contains a set of open source APIs that provide support for natural interaction with devices via methods such as voice command recognition, hand gestures, and body
     motion tracking. Prebuilt binaries can be found [here](http://structure.io/openni). The source code of [OpenNI](https://github.com/OpenNI/OpenNI) and [OpenNI2](https://github.com/OpenNI/OpenNI2) are also available on Github.
@@ -213,7 +212,7 @@ libraries). If you do not need the support for some of these, you can just freel
 
     -#  In case of the [Eigen](http://eigen.tuxfamily.org/index.php?title=Main_Page#Download) library it is again a case of download and extract to the
         `D:/OpenCV/dep` directory.
-    -#  Same as above with [OpenEXR](http://www.openexr.com/downloads.html).
+    -#  Same as above with [OpenEXR](https://github.com/AcademySoftwareFoundation/openexr/releases).
     -#  For the [OpenNI Framework](http://www.openni.org/) you need to install both the [development
         build](http://www.openni.org/downloadfiles/opennimodules/openni-binaries/21-stable) and the
         [PrimeSensor
@@ -223,7 +222,7 @@ libraries). If you do not need the support for some of these, you can just freel
         according to your OS.
     -#  In case of the Qt framework you need to build yourself the binary files (unless you use the
         Microsoft Visual Studio 2008 with 32 bit compiler). To do this go to the [Qt
-        Downloads](http://qt.nokia.com/downloads) page. Download the source files (not the
+        Downloads](https://download.qt.io/archive/qt/) page. Download the source files (not the
         installers!!!):
 
         ![](images/qtDownloadThisPackage.png)
@@ -364,8 +363,7 @@ libraries). If you do not need the support for some of these, you can just freel
     caused mostly by old video card drivers. For testing the GPU (if built) run the
     *performance_gpu.exe* sample application.
 
-Set the OpenCV environment variable and add it to the systems path {#tutorial_windows_install_path}
-=================================================================
+## Set the OpenCV environment variable and add it to the systems path {#tutorial_windows_install_path}
 
 First, we set an environment variable to make our work easier. This will hold the build directory of
 our OpenCV library that we use in our projects. Start up a command window and enter:
@@ -378,6 +376,12 @@ our OpenCV library that we use in our projects. Start up a command window and en
 
     setx OpenCV_DIR D:\OpenCV\build\x64\vc16     (suggested for Visual Studio 2019 - 64 bit Windows)
     setx OpenCV_DIR D:\OpenCV\build\x86\vc16     (suggested for Visual Studio 2019 - 32 bit Windows)
+
+    setx OpenCV_DIR D:\OpenCV\build\x64\vc17     (suggested for Visual Studio 2022 - 64 bit Windows)
+    setx OpenCV_DIR D:\OpenCV\build\x86\vc17     (suggested for Visual Studio 2022 - 32 bit Windows)
+
+    setx OpenCV_DIR D:\OpenCV\build\x64\vc18     (suggested for Visual Studio 2026 - 64 bit Windows)
+    setx OpenCV_DIR D:\OpenCV\build\x86\vc18     (suggested for Visual Studio 2026 - 32 bit Windows)
 @endcode
 Here the directory is where you have your OpenCV binaries (*extracted* or *built*). You can have
 different platform (e.g. x64 instead of x86) or compiler type, so substitute appropriate value.

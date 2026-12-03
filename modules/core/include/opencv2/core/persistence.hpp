@@ -53,50 +53,6 @@
 #  error persistence.hpp header must be compiled as C++
 #endif
 
-//! @addtogroup core_c
-//! @{
-
-/** @brief "black box" representation of the file storage associated with a file on disk.
-
-Several functions that are described below take CvFileStorage\* as inputs and allow the user to
-save or to load hierarchical collections that consist of scalar values, standard CXCore objects
-(such as matrices, sequences, graphs), and user-defined objects.
-
-OpenCV can read and write data in XML (<http://www.w3c.org/XML>), YAML (<http://www.yaml.org>) or
-JSON (<http://www.json.org/>) formats. Below is an example of 3x3 floating-point identity matrix A,
-stored in XML and YAML files
-using CXCore functions:
-XML:
-@code{.xml}
-    <?xml version="1.0">
-    <opencv_storage>
-    <A type_id="opencv-matrix">
-      <rows>3</rows>
-      <cols>3</cols>
-      <dt>f</dt>
-      <data>1. 0. 0. 0. 1. 0. 0. 0. 1.</data>
-    </A>
-    </opencv_storage>
-@endcode
-YAML:
-@code{.yaml}
-    %YAML:1.0
-    A: !!opencv-matrix
-      rows: 3
-      cols: 3
-      dt: f
-      data: [ 1., 0., 0., 0., 1., 0., 0., 0., 1.]
-@endcode
-As it can be seen from the examples, XML uses nested tags to represent hierarchy, while YAML uses
-indentation for that purpose (similar to the Python programming language).
-
-The same functions can read and write data in both formats; the particular format is determined by
-the extension of the opened file, ".xml" for XML files, ".yml" or ".yaml" for YAML and ".json" for
-JSON.
- */
-
-//! @} core_c
-
 #include "opencv2/core/types.hpp"
 #include "opencv2/core/mat.hpp"
 
@@ -136,8 +92,8 @@ Here is an example:
         fs << "frameCount" << 5;
         time_t rawtime; time(&rawtime);
         fs << "calibrationDate" << asctime(localtime(&rawtime));
-        Mat cameraMatrix = (Mat_<double>(3,3) << 1000, 0, 320, 0, 1000, 240, 0, 0, 1);
-        Mat distCoeffs = (Mat_<double>(5,1) << 0.1, 0.01, -0.001, 0, 0);
+        Mat cameraMatrix = Mat_<double>({3,3},{1000, 0, 320, 0, 1000, 240, 0, 0, 1});
+        Mat distCoeffs = Mat_<double>({5,1},{0.1, 0.01, -0.001, 0, 0});
         fs << "cameraMatrix" << cameraMatrix << "distCoeffs" << distCoeffs;
         fs << "features" << "[";
         for( int i = 0; i < 3; i++ )
@@ -283,13 +239,14 @@ element is a structure of 2 integers, followed by a single-precision floating-po
 equivalent notations of the above specification are `iif`, `2i1f` and so forth. Other examples: `u`
 means that the array consists of bytes, and `2d` means the array consists of pairs of doubles.
 
-@see @ref samples/cpp/filestorage.cpp
+@see @ref samples/cpp/tutorial_code/core/file_input_output/file_input_output.cpp
 */
 
 //! @{
 
-/** @example samples/cpp/filestorage.cpp
+/** @example samples/cpp/tutorial_code/core/file_input_output/file_input_output.cpp
 A complete example using the FileStorage interface
+Check @ref tutorial_file_input_output_with_xml_yml "the corresponding tutorial" for more details
 */
 
 ////////////////////////// XML & YAML I/O //////////////////////////
@@ -316,16 +273,17 @@ public:
         FORMAT_XML  = (1<<3), //!< flag, XML format
         FORMAT_YAML = (2<<3), //!< flag, YAML format
         FORMAT_JSON = (3<<3), //!< flag, JSON format
+        FORMAT_YAML_1_0 = (4<<3), //!< flag, Legacy YAML 1.0 format (strict headers, booleans as ints)
 
         BASE64      = 64,     //!< flag, write rawdata in Base64 by default. (consider using WRITE_BASE64)
         WRITE_BASE64 = BASE64 | WRITE, //!< flag, enable both WRITE and BASE64
     };
     enum State
     {
-        UNDEFINED      = 0,
-        VALUE_EXPECTED = 1,
-        NAME_EXPECTED  = 2,
-        INSIDE_MAP     = 4
+        UNDEFINED      = 0,  //!< Initial or uninitialized state.
+        VALUE_EXPECTED = 1,  //!< Expecting a value in the current position.
+        NAME_EXPECTED  = 2,  //!< Expecting a key/name in the current position.
+        INSIDE_MAP     = 4   //!< Indicates being inside a map (a set of key-value pairs).
     };
 
     /** @brief The constructors.
@@ -349,8 +307,12 @@ public:
      before opening the file.
      @param filename Name of the file to open or the text string to read the data from.
      Extension of the file (.xml, .yml/.yaml or .json) determines its format (XML, YAML or JSON
-     respectively). Also you can append .gz to work with compressed files, for example myHugeMatrix.xml.gz. If both
-     FileStorage::WRITE and FileStorage::MEMORY flags are specified, source is used just to specify
+     respectively). Also you can append .gz to work with compressed files, for example myHugeMatrix.xml.gz.
+     You can also specify a compression level from 0 to 9 by appending it to the extension
+     (e.g. ".gz0" for no compression, ".gz9" for high compression).
+     The last digit will be truncated internally to write/read.
+     (e.g. If "a.xml.gz9" is specified, "a.xml.gz" is used for the actual file name.)
+     If both FileStorage::WRITE and FileStorage::MEMORY flags are specified, source is used just to specify
      the output file format (e.g. mydata.xml, .yml etc.). A file name can also contain parameters.
      You can use this format, "*?base64" (e.g. "file.json?base64" (case sensitive)), as an alternative to
      FileStorage::BASE64 flag.
@@ -408,7 +370,11 @@ public:
      */
     CV_WRAP void write(const String& name, int val);
     /// @overload
+    CV_WRAP void write(const String& name, int64_t val);
+    /// @overload
     CV_WRAP void write(const String& name, double val);
+    /// @overload
+    CV_WRAP void write(const String& name, bool val);
     /// @overload
     CV_WRAP void write(const String& name, const String& val);
     /// @overload
@@ -573,6 +539,8 @@ public:
     CV_WRAP size_t rawSize() const;
     //! returns the node content as an integer. If the node stores floating-point number, it is rounded.
     operator int() const;
+    //! returns the node content as a signed 64bit integer. If the node stores floating-point number, it is rounded.
+    operator int64_t() const;
     //! returns the node content as float
     operator float() const;
     //! returns the node content as double
@@ -696,36 +664,38 @@ protected:
 
 /////////////////// XML & YAML I/O implementation //////////////////
 
-//! @relates cv::FileStorage
-//! @{
-
 CV_EXPORTS void write( FileStorage& fs, const String& name, int value );
+CV_EXPORTS void write( FileStorage& fs, const String& name, bool value );
+CV_EXPORTS void write( FileStorage& fs, const String& name, int64_t value );
 CV_EXPORTS void write( FileStorage& fs, const String& name, float value );
 CV_EXPORTS void write( FileStorage& fs, const String& name, double value );
 CV_EXPORTS void write( FileStorage& fs, const String& name, const String& value );
 CV_EXPORTS void write( FileStorage& fs, const String& name, const Mat& value );
 CV_EXPORTS void write( FileStorage& fs, const String& name, const SparseMat& value );
+static inline void write( FileStorage& fs, const String& name, const fp8_t& value )  { write( fs, name, (float)value ); }
+static inline void write( FileStorage& fs, const String& name, const fp8a_t& value ) { write( fs, name, (float)value ); }
 #ifdef CV__LEGACY_PERSISTENCE
 CV_EXPORTS void write( FileStorage& fs, const String& name, const std::vector<KeyPoint>& value);
 CV_EXPORTS void write( FileStorage& fs, const String& name, const std::vector<DMatch>& value);
 #endif
 
 CV_EXPORTS void writeScalar( FileStorage& fs, int value );
+CV_EXPORTS void writeScalar( FileStorage& fs, int64_t value );
 CV_EXPORTS void writeScalar( FileStorage& fs, float value );
 CV_EXPORTS void writeScalar( FileStorage& fs, double value );
 CV_EXPORTS void writeScalar( FileStorage& fs, const String& value );
 
-//! @}
-
-//! @relates cv::FileNode
-//! @{
-
 CV_EXPORTS void read(const FileNode& node, int& value, int default_value);
+CV_EXPORTS void read(const FileNode& node, int64_t& value, int64_t default_value);
 CV_EXPORTS void read(const FileNode& node, float& value, float default_value);
 CV_EXPORTS void read(const FileNode& node, double& value, double default_value);
 CV_EXPORTS void read(const FileNode& node, std::string& value, const std::string& default_value);
 CV_EXPORTS void read(const FileNode& node, Mat& mat, const Mat& default_mat = Mat() );
 CV_EXPORTS void read(const FileNode& node, SparseMat& mat, const SparseMat& default_mat = SparseMat() );
+static inline void read(const FileNode& node, fp8_t& value, const fp8_t& default_value = fp8_t())
+{ float f; read(node, f, (float)default_value); value = fp8_t(f); }
+static inline void read(const FileNode& node, fp8a_t& value, const fp8a_t& default_value = fp8a_t())
+{ float f; read(node, f, (float)default_value); value = fp8a_t(f); }
 #ifdef CV__LEGACY_PERSISTENCE
 CV_EXPORTS void read(const FileNode& node, std::vector<KeyPoint>& keypoints);
 CV_EXPORTS void read(const FileNode& node, std::vector<DMatch>& matches);
@@ -733,45 +703,45 @@ CV_EXPORTS void read(const FileNode& node, std::vector<DMatch>& matches);
 CV_EXPORTS void read(const FileNode& node, KeyPoint& value, const KeyPoint& default_value);
 CV_EXPORTS void read(const FileNode& node, DMatch& value, const DMatch& default_value);
 
-template<typename _Tp> static inline void read(const FileNode& node, Point_<_Tp>& value, const Point_<_Tp>& default_value)
+template<typename _Tp> inline void read(const FileNode& node, Point_<_Tp>& value, const Point_<_Tp>& default_value)
 {
     std::vector<_Tp> temp; FileNodeIterator it = node.begin(); it >> temp;
     value = temp.size() != 2 ? default_value : Point_<_Tp>(saturate_cast<_Tp>(temp[0]), saturate_cast<_Tp>(temp[1]));
 }
 
-template<typename _Tp> static inline void read(const FileNode& node, Point3_<_Tp>& value, const Point3_<_Tp>& default_value)
+template<typename _Tp> inline void read(const FileNode& node, Point3_<_Tp>& value, const Point3_<_Tp>& default_value)
 {
     std::vector<_Tp> temp; FileNodeIterator it = node.begin(); it >> temp;
     value = temp.size() != 3 ? default_value : Point3_<_Tp>(saturate_cast<_Tp>(temp[0]), saturate_cast<_Tp>(temp[1]),
                                                             saturate_cast<_Tp>(temp[2]));
 }
 
-template<typename _Tp> static inline void read(const FileNode& node, Size_<_Tp>& value, const Size_<_Tp>& default_value)
+template<typename _Tp> inline void read(const FileNode& node, Size_<_Tp>& value, const Size_<_Tp>& default_value)
 {
     std::vector<_Tp> temp; FileNodeIterator it = node.begin(); it >> temp;
     value = temp.size() != 2 ? default_value : Size_<_Tp>(saturate_cast<_Tp>(temp[0]), saturate_cast<_Tp>(temp[1]));
 }
 
-template<typename _Tp> static inline void read(const FileNode& node, Complex<_Tp>& value, const Complex<_Tp>& default_value)
+template<typename _Tp> inline void read(const FileNode& node, Complex<_Tp>& value, const Complex<_Tp>& default_value)
 {
     std::vector<_Tp> temp; FileNodeIterator it = node.begin(); it >> temp;
     value = temp.size() != 2 ? default_value : Complex<_Tp>(saturate_cast<_Tp>(temp[0]), saturate_cast<_Tp>(temp[1]));
 }
 
-template<typename _Tp> static inline void read(const FileNode& node, Rect_<_Tp>& value, const Rect_<_Tp>& default_value)
+template<typename _Tp> inline void read(const FileNode& node, Rect_<_Tp>& value, const Rect_<_Tp>& default_value)
 {
     std::vector<_Tp> temp; FileNodeIterator it = node.begin(); it >> temp;
     value = temp.size() != 4 ? default_value : Rect_<_Tp>(saturate_cast<_Tp>(temp[0]), saturate_cast<_Tp>(temp[1]),
                                                           saturate_cast<_Tp>(temp[2]), saturate_cast<_Tp>(temp[3]));
 }
 
-template<typename _Tp, int cn> static inline void read(const FileNode& node, Vec<_Tp, cn>& value, const Vec<_Tp, cn>& default_value)
+template<typename _Tp, int cn> inline void read(const FileNode& node, Vec<_Tp, cn>& value, const Vec<_Tp, cn>& default_value)
 {
     std::vector<_Tp> temp; FileNodeIterator it = node.begin(); it >> temp;
     value = temp.size() != cn ? default_value : Vec<_Tp, cn>(&temp[0]);
 }
 
-template<typename _Tp, int m, int n> static inline void read(const FileNode& node, Matx<_Tp, m, n>& value, const Matx<_Tp, m, n>& default_matx = Matx<_Tp, m, n>())
+template<typename _Tp, int m, int n> inline void read(const FileNode& node, Matx<_Tp, m, n>& value, const Matx<_Tp, m, n>& default_matx = Matx<_Tp, m, n>())
 {
     Mat temp;
     read(node, temp); // read as a Mat class
@@ -782,24 +752,21 @@ template<typename _Tp, int m, int n> static inline void read(const FileNode& nod
         value = Matx<_Tp, m, n>(temp);
 }
 
-template<typename _Tp> static inline void read(const FileNode& node, Scalar_<_Tp>& value, const Scalar_<_Tp>& default_value)
+template<typename _Tp> inline void read(const FileNode& node, Scalar_<_Tp>& value, const Scalar_<_Tp>& default_value)
 {
     std::vector<_Tp> temp; FileNodeIterator it = node.begin(); it >> temp;
     value = temp.size() != 4 ? default_value : Scalar_<_Tp>(saturate_cast<_Tp>(temp[0]), saturate_cast<_Tp>(temp[1]),
                                                             saturate_cast<_Tp>(temp[2]), saturate_cast<_Tp>(temp[3]));
 }
 
-static inline void read(const FileNode& node, Range& value, const Range& default_value)
+inline void read(const FileNode& node, Range& value, const Range& default_value)
 {
     Point2i temp(value.start, value.end); const Point2i default_temp = Point2i(default_value.start, default_value.end);
     read(node, temp, default_temp);
     value.start = temp.x; value.end = temp.y;
 }
 
-//! @}
-
 /** @brief Writes string to a file storage.
-@relates cv::FileStorage
  */
 CV_EXPORTS FileStorage& operator << (FileStorage& fs, const String& str);
 
@@ -884,10 +851,7 @@ namespace internal
 
 //! @endcond
 
-//! @relates cv::FileStorage
-//! @{
-
-template<typename _Tp> static inline
+template<typename _Tp> inline
 void write(FileStorage& fs, const _Tp& value)
 {
     write(fs, String(), value);
@@ -917,14 +881,14 @@ void write( FileStorage& fs, const String& value )
     writeScalar(fs, value);
 }
 
-template<typename _Tp> static inline
+template<typename _Tp> inline
 void write(FileStorage& fs, const Point_<_Tp>& pt )
 {
     write(fs, pt.x);
     write(fs, pt.y);
 }
 
-template<typename _Tp> static inline
+template<typename _Tp> inline
 void write(FileStorage& fs, const Point3_<_Tp>& pt )
 {
     write(fs, pt.x);
@@ -932,21 +896,21 @@ void write(FileStorage& fs, const Point3_<_Tp>& pt )
     write(fs, pt.z);
 }
 
-template<typename _Tp> static inline
+template<typename _Tp> inline
 void write(FileStorage& fs, const Size_<_Tp>& sz )
 {
     write(fs, sz.width);
     write(fs, sz.height);
 }
 
-template<typename _Tp> static inline
+template<typename _Tp> inline
 void write(FileStorage& fs, const Complex<_Tp>& c )
 {
     write(fs, c.re);
     write(fs, c.im);
 }
 
-template<typename _Tp> static inline
+template<typename _Tp> inline
 void write(FileStorage& fs, const Rect_<_Tp>& r )
 {
     write(fs, r.x);
@@ -955,20 +919,20 @@ void write(FileStorage& fs, const Rect_<_Tp>& r )
     write(fs, r.height);
 }
 
-template<typename _Tp, int cn> static inline
+template<typename _Tp, int cn> inline
 void write(FileStorage& fs, const Vec<_Tp, cn>& v )
 {
     for(int i = 0; i < cn; i++)
         write(fs, v.val[i]);
 }
 
-template<typename _Tp, int m, int n> static inline
+template<typename _Tp, int m, int n> inline
 void write(FileStorage& fs, const Matx<_Tp, m, n>& x )
 {
     write(fs, Mat(x)); // write as a Mat class
 }
 
-template<typename _Tp> static inline
+template<typename _Tp> inline
 void write(FileStorage& fs, const Scalar_<_Tp>& s )
 {
     write(fs, s.val[0]);
@@ -977,83 +941,83 @@ void write(FileStorage& fs, const Scalar_<_Tp>& s )
     write(fs, s.val[3]);
 }
 
-static inline
+inline
 void write(FileStorage& fs, const Range& r )
 {
     write(fs, r.start);
     write(fs, r.end);
 }
 
-template<typename _Tp> static inline
+template<typename _Tp> inline
 void write( FileStorage& fs, const std::vector<_Tp>& vec )
 {
     cv::internal::VecWriterProxy<_Tp, traits::SafeFmt<_Tp>::fmt != 0> w(&fs);
     w(vec);
 }
 
-template<typename _Tp> static inline
+template<typename _Tp> inline
 void write(FileStorage& fs, const String& name, const Point_<_Tp>& pt )
 {
     cv::internal::WriteStructContext ws(fs, name, FileNode::SEQ+FileNode::FLOW);
     write(fs, pt);
 }
 
-template<typename _Tp> static inline
+template<typename _Tp> inline
 void write(FileStorage& fs, const String& name, const Point3_<_Tp>& pt )
 {
     cv::internal::WriteStructContext ws(fs, name, FileNode::SEQ+FileNode::FLOW);
     write(fs, pt);
 }
 
-template<typename _Tp> static inline
+template<typename _Tp> inline
 void write(FileStorage& fs, const String& name, const Size_<_Tp>& sz )
 {
     cv::internal::WriteStructContext ws(fs, name, FileNode::SEQ+FileNode::FLOW);
     write(fs, sz);
 }
 
-template<typename _Tp> static inline
+template<typename _Tp> inline
 void write(FileStorage& fs, const String& name, const Complex<_Tp>& c )
 {
     cv::internal::WriteStructContext ws(fs, name, FileNode::SEQ+FileNode::FLOW);
     write(fs, c);
 }
 
-template<typename _Tp> static inline
+template<typename _Tp> inline
 void write(FileStorage& fs, const String& name, const Rect_<_Tp>& r )
 {
     cv::internal::WriteStructContext ws(fs, name, FileNode::SEQ+FileNode::FLOW);
     write(fs, r);
 }
 
-template<typename _Tp, int cn> static inline
+template<typename _Tp, int cn> inline
 void write(FileStorage& fs, const String& name, const Vec<_Tp, cn>& v )
 {
     cv::internal::WriteStructContext ws(fs, name, FileNode::SEQ+FileNode::FLOW);
     write(fs, v);
 }
 
-template<typename _Tp, int m, int n> static inline
+template<typename _Tp, int m, int n> inline
 void write(FileStorage& fs, const String& name, const Matx<_Tp, m, n>& x )
 {
     write(fs, name, Mat(x)); // write as a Mat class
 }
 
-template<typename _Tp> static inline
+template<typename _Tp> inline
 void write(FileStorage& fs, const String& name, const Scalar_<_Tp>& s )
 {
     cv::internal::WriteStructContext ws(fs, name, FileNode::SEQ+FileNode::FLOW);
     write(fs, s);
 }
 
-static inline
+inline
 void write(FileStorage& fs, const String& name, const Range& r )
 {
     cv::internal::WriteStructContext ws(fs, name, FileNode::SEQ+FileNode::FLOW);
     write(fs, r);
 }
 
-static inline
+inline
 void write(FileStorage& fs, const String& name, const KeyPoint& kpt)
 {
     cv::internal::WriteStructContext ws(fs, name, FileNode::SEQ+FileNode::FLOW);
@@ -1066,7 +1030,7 @@ void write(FileStorage& fs, const String& name, const KeyPoint& kpt)
     write(fs, kpt.class_id);
 }
 
-static inline
+inline
 void write(FileStorage& fs, const String& name, const DMatch& m)
 {
     cv::internal::WriteStructContext ws(fs, name, FileNode::SEQ+FileNode::FLOW);
@@ -1077,19 +1041,19 @@ void write(FileStorage& fs, const String& name, const DMatch& m)
 }
 
 template<typename _Tp, typename std::enable_if< std::is_enum<_Tp>::value >::type* = nullptr>
-static inline void write( FileStorage& fs, const String& name, const _Tp& val )
+inline void write( FileStorage& fs, const String& name, const _Tp& val )
 {
     write(fs, name, static_cast<int>(val));
 }
 
-template<typename _Tp> static inline
+template<typename _Tp> inline
 void write( FileStorage& fs, const String& name, const std::vector<_Tp>& vec )
 {
     cv::internal::WriteStructContext ws(fs, name, FileNode::SEQ+(traits::SafeFmt<_Tp>::fmt != 0 ? FileNode::FLOW : 0));
     write(fs, vec);
 }
 
-template<typename _Tp> static inline
+template<typename _Tp> inline
 void write( FileStorage& fs, const String& name, const std::vector< std::vector<_Tp> >& vec )
 {
     cv::internal::WriteStructContext ws(fs, name, FileNode::SEQ);
@@ -1103,14 +1067,14 @@ void write( FileStorage& fs, const String& name, const std::vector< std::vector<
 #ifdef CV__LEGACY_PERSISTENCE
 // This code is not needed anymore, but it is preserved here to keep source compatibility
 // Implementation is similar to templates instantiations
-static inline void write(FileStorage& fs, const KeyPoint& kpt) { write(fs, String(), kpt); }
-static inline void write(FileStorage& fs, const DMatch& m) { write(fs, String(), m); }
-static inline void write(FileStorage& fs, const std::vector<KeyPoint>& vec)
+inline void write(FileStorage& fs, const KeyPoint& kpt) { write(fs, String(), kpt); }
+inline void write(FileStorage& fs, const DMatch& m) { write(fs, String(), m); }
+inline void write(FileStorage& fs, const std::vector<KeyPoint>& vec)
 {
     cv::internal::VecWriterProxy<KeyPoint, 0> w(&fs);
     w(vec);
 }
-static inline void write(FileStorage& fs, const std::vector<DMatch>& vec)
+inline void write(FileStorage& fs, const std::vector<DMatch>& vec)
 {
     cv::internal::VecWriterProxy<DMatch, 0> w(&fs);
     w(vec);
@@ -1118,12 +1082,8 @@ static inline void write(FileStorage& fs, const std::vector<DMatch>& vec)
 }
 #endif
 
-//! @} FileStorage
 
-//! @relates cv::FileNode
-//! @{
-
-static inline
+inline
 void read(const FileNode& node, bool& value, bool default_value)
 {
     int temp;
@@ -1131,7 +1091,7 @@ void read(const FileNode& node, bool& value, bool default_value)
     value = temp != 0;
 }
 
-static inline
+inline
 void read(const FileNode& node, uchar& value, uchar default_value)
 {
     int temp;
@@ -1139,7 +1099,7 @@ void read(const FileNode& node, uchar& value, uchar default_value)
     value = saturate_cast<uchar>(temp);
 }
 
-static inline
+inline
 void read(const FileNode& node, schar& value, schar default_value)
 {
     int temp;
@@ -1147,7 +1107,7 @@ void read(const FileNode& node, schar& value, schar default_value)
     value = saturate_cast<schar>(temp);
 }
 
-static inline
+inline
 void read(const FileNode& node, ushort& value, ushort default_value)
 {
     int temp;
@@ -1155,7 +1115,7 @@ void read(const FileNode& node, ushort& value, ushort default_value)
     value = saturate_cast<ushort>(temp);
 }
 
-static inline
+inline
 void read(const FileNode& node, short& value, short default_value)
 {
     int temp;
@@ -1163,7 +1123,7 @@ void read(const FileNode& node, short& value, short default_value)
     value = saturate_cast<short>(temp);
 }
 
-template<typename _Tp> static inline
+template<typename _Tp> inline
 void read( FileNodeIterator& it, std::vector<_Tp>& vec, size_t maxCount = (size_t)INT_MAX )
 {
     cv::internal::VecReaderProxy<_Tp, traits::SafeFmt<_Tp>::fmt != 0> r(&it);
@@ -1171,14 +1131,14 @@ void read( FileNodeIterator& it, std::vector<_Tp>& vec, size_t maxCount = (size_
 }
 
 template<typename _Tp, typename std::enable_if< std::is_enum<_Tp>::value >::type* = nullptr>
-static inline void read(const FileNode& node, _Tp& value, const _Tp& default_value = static_cast<_Tp>(0))
+inline void read(const FileNode& node, _Tp& value, const _Tp& default_value = static_cast<_Tp>(0))
 {
     int temp;
     read(node, temp, static_cast<int>(default_value));
     value = static_cast<_Tp>(temp);
 }
 
-template<typename _Tp> static inline
+template<typename _Tp> inline
 void read( const FileNode& node, std::vector<_Tp>& vec, const std::vector<_Tp>& default_value = std::vector<_Tp>() )
 {
     if(node.empty())
@@ -1190,7 +1150,7 @@ void read( const FileNode& node, std::vector<_Tp>& vec, const std::vector<_Tp>& 
     }
 }
 
-static inline
+inline
 void read( const FileNode& node, std::vector<KeyPoint>& vec, const std::vector<KeyPoint>& default_value )
 {
     if(node.empty())
@@ -1199,7 +1159,7 @@ void read( const FileNode& node, std::vector<KeyPoint>& vec, const std::vector<K
         read(node, vec);
 }
 
-static inline
+inline
 void read( const FileNode& node, std::vector<DMatch>& vec, const std::vector<DMatch>& default_value )
 {
     if(node.empty())
@@ -1208,14 +1168,9 @@ void read( const FileNode& node, std::vector<DMatch>& vec, const std::vector<DMa
         read(node, vec);
 }
 
-//! @} FileNode
-
-//! @relates cv::FileStorage
-//! @{
-
 /** @brief Writes data to a file storage.
  */
-template<typename _Tp> static inline
+template<typename _Tp> inline
 FileStorage& operator << (FileStorage& fs, const _Tp& value)
 {
     if( !fs.isOpened() )
@@ -1230,7 +1185,7 @@ FileStorage& operator << (FileStorage& fs, const _Tp& value)
 
 /** @brief Writes data to a file storage.
  */
-static inline
+inline
 FileStorage& operator << (FileStorage& fs, const char* str)
 {
     return (fs << String(str));
@@ -1238,20 +1193,15 @@ FileStorage& operator << (FileStorage& fs, const char* str)
 
 /** @brief Writes data to a file storage.
  */
-static inline
+inline
 FileStorage& operator << (FileStorage& fs, char* value)
 {
     return (fs << String(value));
 }
 
-//! @} FileStorage
-
-//! @relates cv::FileNodeIterator
-//! @{
-
 /** @brief Reads data from a file storage.
  */
-template<typename _Tp> static inline
+template<typename _Tp> inline
 FileNodeIterator& operator >> (FileNodeIterator& it, _Tp& value)
 {
     read( *it, value, _Tp());
@@ -1260,7 +1210,7 @@ FileNodeIterator& operator >> (FileNodeIterator& it, _Tp& value)
 
 /** @brief Reads data from a file storage.
  */
-template<typename _Tp> static inline
+template<typename _Tp> inline
 FileNodeIterator& operator >> (FileNodeIterator& it, std::vector<_Tp>& vec)
 {
     cv::internal::VecReaderProxy<_Tp, traits::SafeFmt<_Tp>::fmt != 0> r(&it);
@@ -1268,14 +1218,9 @@ FileNodeIterator& operator >> (FileNodeIterator& it, std::vector<_Tp>& vec)
     return it;
 }
 
-//! @} FileNodeIterator
-
-//! @relates cv::FileNode
-//! @{
-
 /** @brief Reads data from a file storage.
  */
-template<typename _Tp> static inline
+template<typename _Tp> inline
 void operator >> (const FileNode& n, _Tp& value)
 {
     read( n, value, _Tp());
@@ -1283,7 +1228,7 @@ void operator >> (const FileNode& n, _Tp& value)
 
 /** @brief Reads data from a file storage.
  */
-template<typename _Tp> static inline
+template<typename _Tp> inline
 void operator >> (const FileNode& n, std::vector<_Tp>& vec)
 {
     FileNodeIterator it = n.begin();
@@ -1293,7 +1238,7 @@ void operator >> (const FileNode& n, std::vector<_Tp>& vec)
 /** @brief Reads KeyPoint from a file storage.
 */
 //It needs special handling because it contains two types of fields, int & float.
-static inline
+inline
 void operator >> (const FileNode& n, KeyPoint& kpt)
 {
     FileNodeIterator it = n.begin();
@@ -1301,12 +1246,12 @@ void operator >> (const FileNode& n, KeyPoint& kpt)
 }
 
 #ifdef CV__LEGACY_PERSISTENCE
-static inline
+inline
 void operator >> (const FileNode& n, std::vector<KeyPoint>& vec)
 {
     read(n, vec);
 }
-static inline
+inline
 void operator >> (const FileNode& n, std::vector<DMatch>& vec)
 {
     read(n, vec);
@@ -1316,34 +1261,27 @@ void operator >> (const FileNode& n, std::vector<DMatch>& vec)
 /** @brief Reads DMatch from a file storage.
 */
 //It needs special handling because it contains two types of fields, int & float.
-static inline
+inline
 void operator >> (const FileNode& n, DMatch& m)
 {
     FileNodeIterator it = n.begin();
     it >> m.queryIdx >> m.trainIdx >> m.imgIdx >> m.distance;
 }
 
-//! @} FileNode
-
-//! @relates cv::FileNodeIterator
-//! @{
-
 CV_EXPORTS bool operator == (const FileNodeIterator& it1, const FileNodeIterator& it2);
 CV_EXPORTS bool operator != (const FileNodeIterator& it1, const FileNodeIterator& it2);
 
-static inline
+inline
 ptrdiff_t operator - (const FileNodeIterator& it1, const FileNodeIterator& it2)
 {
     return it2.remaining() - it1.remaining();
 }
 
-static inline
+inline
 bool operator < (const FileNodeIterator& it1, const FileNodeIterator& it2)
 {
     return it1.remaining() > it2.remaining();
 }
-
-//! @} FileNodeIterator
 
 } // cv
 

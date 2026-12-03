@@ -46,12 +46,10 @@
 #include "opencv2/core/private.hpp"
 
 #include "opencv2/stereo.hpp"
-#include "opencv2/3d.hpp"
+#include "opencv2/geometry.hpp"
 #include "opencv2/imgproc.hpp"
 
 #include "opencv2/core/ocl.hpp"
-
-#define GET_OPTIMIZED(func) (func)
 
 
 namespace cv
@@ -65,7 +63,7 @@ namespace cv
  * @param ep outlier ratio
  * @param modelPoints number of model points required for estimation
  * @param maxIters maximum number of iterations
- * @return
+ * @return The number of iterations according to the formula
  * \f[
  * \frac{\ln(1-p)}{\ln\left(1-(1-ep)^\mathrm{modelPoints}\right)}
  * \f]

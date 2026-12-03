@@ -42,22 +42,17 @@
 
 #include "../precomp.hpp"
 #include "layers_common.hpp"
+#include "../net_impl.hpp"
 #include "opencv2/core/hal/intrin.hpp"
 #include "../op_cuda.hpp"
-#include "../op_halide.hpp"
 #include "../op_inf_engine.hpp"
 #include "../op_webnn.hpp"
 #include "../op_cann.hpp"
 
 #ifdef HAVE_DNN_NGRAPH
 #include "../ie_ngraph.hpp"
-#if INF_ENGINE_VER_MAJOR_GT(INF_ENGINE_RELEASE_2020_4)
-#include <ngraph/op/roi_pooling.hpp>
-#include <ngraph/op/psroi_pooling.hpp>
-#else
-#include <ngraph/op/experimental/layers/roi_pooling.hpp>
-#include <ngraph/op/experimental/layers/psroi_pooling.hpp>
-#endif
+#include <openvino/op/roi_pooling.hpp>
+#include <openvino/op/psroi_pooling.hpp>
 #endif
 
 #include "../op_vkcom.hpp"
@@ -65,24 +60,15 @@
 #include <float.h>
 #include <algorithm>
 #include <numeric>
-using std::max;
-using std::min;
 
 #ifdef HAVE_OPENCL
 #include "opencl_kernels_dnn.hpp"
 using namespace cv::dnn::ocl4dnn;
 #endif
 
-#ifdef HAVE_HALIDE
-#if 0  // size_t is not well supported in Halide operations
-typedef size_t HALIDE_DIFF_T;
-#else
-typedef int HALIDE_DIFF_T;
-#endif
-#endif
-
 #ifdef HAVE_CUDA
 #include "../cuda4dnn/primitives/pooling.hpp"
+#include "../cuda4dnn/primitives/average_pooling.hpp"
 #include "../cuda4dnn/primitives/roi_pooling.hpp"
 #include "../cuda4dnn/primitives/max_unpooling.hpp"
 using namespace cv::dnn::cuda4dnn;
@@ -161,6 +147,8 @@ public:
         outputs_arr.getMatVector(outputs);
 
         CV_Assert(!inputs.empty());
+        if (inputs[0].size.layout == DATA_LAYOUT_BLOCK)
+            return;
 
         std::vector<int> inp;
         std::vector<int> out;
@@ -169,23 +157,26 @@ public:
             out.push_back(outputs[0].size[i]);
         }
         if (globalPooling) {
+            CV_CheckLE(inp.size(), isGlobalPooling.size(), "");
             std::vector<size_t> finalKernel;
-            for (int i = 0; i < inp.size(); i++) {
-                int idx = isGlobalPooling.size() - inp.size() + i;
+            for (size_t i = 0; i < inp.size(); i++) {
+                size_t idx = isGlobalPooling.size() - inp.size() + i;
                 finalKernel.push_back(isGlobalPooling[idx] ? inp[i] : kernel_size[idx]);
-             }
-             kernel_size = finalKernel;
-         }
+            }
+            kernel_size = finalKernel;
+
+            expandGlobalPoolingParams(pads_begin, pads_end, strides, kernel_size.size());
+        }
 
         getConvPoolPaddings(inp, kernel_size, strides, padMode, pads_begin, pads_end);
 
         if (inputs[0].dims == 3)
         {
             // Pool1D
-            kernel_size.assign(1, kernel_size[0]);
-            strides.assign(1, strides[0]);
-            pads_begin.assign(1, pads_begin[0]);
-            pads_end.assign(1, pads_end[0]);
+            kernel_size.resize(1, kernel_size[0]);
+            strides.resize(1, strides[0]);
+            pads_begin.resize(1, pads_begin[0]);
+            pads_end.resize(1, pads_end[0]);
         }
 
 #ifdef HAVE_OPENCL
@@ -209,30 +200,18 @@ public:
 #ifdef HAVE_INF_ENGINE
         if (backendId == DNN_BACKEND_INFERENCE_ENGINE_NGRAPH)
         {
-            return !computeMaxIdx && type != STOCHASTIC && kernel_size.size() > 1 && (kernel_size.size() != 3 || !isArmComputePlugin());
+            return type != STOCHASTIC && kernel_size.size() > 1 && (kernel_size.size() != 3 || !isArmComputePlugin()) &&
+                   (!computeMaxIdx || INF_ENGINE_VER_MAJOR_GE(INF_ENGINE_RELEASE_2022_1));
         }
 #endif
         if (backendId == DNN_BACKEND_OPENCV)
         {
             if (kernel_size.size() == 3)
-                return preferableTarget == DNN_TARGET_CPU;
+                return IS_DNN_CPU_TARGET(preferableTarget);
             if (kernel_size.size() <= 2)
                 return true;
             else
                 return false;
-        }
-        else if (backendId == DNN_BACKEND_HALIDE)
-        {
-            if (kernel_size.empty() || kernel_size.size() == 2)
-                return haveHalide() &&
-                       (type == MAX || (type == AVE && !pads_begin[0] && !pads_begin[1] && !pads_end[0] && !pads_end[1]));
-        }
-        else if (backendId == DNN_BACKEND_VKCOM)
-        {
-            if (kernel_size.empty() || kernel_size.size() == 2)
-                return haveVulkan() &&
-                           (type == MAX || type == AVE);
-            return false;
         }
         else if (backendId == DNN_BACKEND_WEBNN)
         {
@@ -299,7 +278,7 @@ public:
         std::vector<UMat> inputs;
         std::vector<UMat> outputs;
 
-        bool use_half = (inps.depth() == CV_16S);
+        bool use_half = (inps.depth() == CV_16F);
         inps.getUMatVector(inputs);
         outs.getUMatVector(outputs);
 
@@ -354,12 +333,21 @@ public:
         CV_TRACE_FUNCTION();
         CV_TRACE_ARG_VALUE(name, "name", name.c_str());
 
+        if (inputs_arr.shape(0).layout == DATA_LAYOUT_BLOCK)
+        {
+            std::vector<Mat> inputs, outputs;
+            inputs_arr.getMatVector(inputs);
+            outputs_arr.getMatVector(outputs);
+            globalPoolBlock(inputs[0], outputs[0]);
+            return;
+        }
+
         if (type == MAX || type == AVE || type == STOCHASTIC)
         {
             CV_OCL_RUN(IS_DNN_OPENCL_TARGET(preferableTarget),
                        forward_ocl(inputs_arr, outputs_arr, internals_arr))
         }
-        if (inputs_arr.depth() == CV_16S)
+        if (inputs_arr.depth() == CV_16F)
         {
             forward_fallback(inputs_arr, outputs_arr, internals_arr);
             return;
@@ -374,8 +362,12 @@ public:
             case MAX:
             {
                 CV_Assert_N(inputs.size() == 1, !computeMaxIdx || outputs.size() == 2);
-                Mat mask = computeMaxIdx ? outputs[1] : Mat();
+                Mat mask;
+                if (computeMaxIdx)
+                    mask.create(shape(outputs[1]), CV_32F);
                 maxPooling(inputs[0], outputs[0], mask);
+                if (computeMaxIdx)
+                    mask.convertTo(outputs[1], CV_64S);
                 break;
             }
             case AVE: case SUM:
@@ -395,16 +387,18 @@ public:
 #ifdef HAVE_CUDA
     Ptr<BackendNode> initCUDA(
         void *context_,
-        const std::vector<Ptr<BackendWrapper>>& inputs,
-        const std::vector<Ptr<BackendWrapper>>& outputs
+        InputArrayOfArrays inputs_,
+        InputArrayOfArrays outputs_
     ) override
     {
         auto context = reinterpret_cast<csl::CSLContext*>(context_);
         if (type == ROI)
             return make_cuda_node<cuda4dnn::ROIPoolingOp>(preferableTarget, std::move(context->stream), spatialScale);
 
-        auto input_wrapper = inputs[0].dynamicCast<CUDABackendWrapper>();
-        auto input_shape = input_wrapper->getShape();
+        std::vector<UMat> inputs, outputs;
+        inputs_.getUMatVector(inputs);
+        outputs_.getUMatVector(outputs);
+        MatShape input_shape = cv::dnn::shape(inputs[0]);
 
         /* storing max indices is a special case and we deal with it separately */
         if (computeMaxIdx) {
@@ -434,8 +428,32 @@ public:
 
             config.input_shape.assign(std::begin(input_shape), std::end(input_shape));
 
-            return make_cuda_node<cuda4dnn::MaxPoolingOp>(preferableTarget, std::move(context->stream), config);
+            int indicesType = CV_MAT_DEPTH(outputs[1].type());
+            CV_CheckType(indicesType, indicesType == CV_32S || indicesType == CV_64S, "Unsupported indices type");
+
+            if (indicesType == CV_32S)
+                return make_cuda_node_with_indices<cuda4dnn::MaxPoolingOp, int32_t>(preferableTarget, CV_MAT_DEPTH(inputs[0].type()), std::move(context->stream), config);
+            else if (indicesType == CV_64S)
+                return make_cuda_node_with_indices<cuda4dnn::MaxPoolingOp, int64_t>(preferableTarget, CV_MAT_DEPTH(inputs[0].type()), std::move(context->stream), config);
+
+            CV_Error(Error::BadDepth, "Unsupported indices type");
+            return Ptr<BackendNode>();
         }
+
+#if defined(HAVE_CUDNNJIT) && !defined(HAVE_CUDNN)
+        if (type == AVE)
+        {
+            const int nspatial = (int)kernel_size.size();
+            cuda4dnn::AveragePoolingConfiguration apconfig;
+            apconfig.kernel_shape.assign(std::begin(kernel_size), std::end(kernel_size));
+            apconfig.strides.assign(std::begin(strides), std::end(strides));
+            apconfig.pads.assign(std::begin(pads_begin), std::end(pads_begin));
+            apconfig.pads.insert(apconfig.pads.end(), std::begin(pads_end), std::end(pads_end));
+            apconfig.dilations.assign(nspatial, 1);
+            apconfig.count_include_pad = avePoolPaddedArea;
+            return make_cuda_node<cuda4dnn::AveragePoolingOp>(preferableTarget, std::move(context->stream), apconfig);
+        }
+#endif
 
         if (input_shape.size() == 3)
         {
@@ -497,69 +515,24 @@ public:
 
         config.input_shape.assign(std::begin(input_shape), std::end(input_shape));
 
-        return make_cuda_node<cuda4dnn::PoolingOp>(preferableTarget, std::move(context->cudnn_handle), config);
+        return make_cuda_node<cuda4dnn::PoolingOp>(preferableTarget, std::move(context->stream),
+                                                   std::move(context->cudnn_handle), config);
     }
 #endif
-
-
-#ifdef HAVE_VULKAN
-    virtual Ptr<BackendNode> initVkCom(const std::vector<Ptr<BackendWrapper> > &inputs) CV_OVERRIDE
-    {
-        int padding_mode;
-        vkcom::PoolType pool_type;
-        int filter_size[2] = {static_cast<int>(kernel_size[0]), static_cast<int>(kernel_size[1])};
-        int pad_size[2] = {static_cast<int>(pads_begin[0]), static_cast<int>(pads_begin[1])};
-        int stride_size[2] = {static_cast<int>(strides[0]), static_cast<int>(strides[1])};
-        pool_type = type == MAX ? vkcom::kPoolTypeMax:
-                   (type == AVE ? vkcom::kPoolTypeAvg:
-                            vkcom::kPoolTypeNum);
-
-        if (padMode.empty())
-        {
-            padding_mode = vkcom::kPaddingModeCaffe;
-        }
-        else if (padMode == "VALID")
-        {
-            padding_mode = vkcom::kPaddingModeValid;
-        }
-        else if (padMode == "SAME")
-        {
-            padding_mode = vkcom::kPaddingModeSame;
-        }
-        else
-            CV_Error(Error::StsError, "Unsupported padding mode " + padMode);
-
-        std::shared_ptr<vkcom::OpBase> op(new vkcom::OpPool(filter_size, pad_size,
-                                                            stride_size, padding_mode,
-                                                            pool_type, avePoolPaddedArea));
-        return Ptr<BackendNode>(new VkComBackendNode(inputs, op));
-    }
-#endif
-
-
-    virtual Ptr<BackendNode> initHalide(const std::vector<Ptr<BackendWrapper> > &inputs) CV_OVERRIDE
-    {
-        if (type == MAX)
-            return initMaxPoolingHalide(inputs);
-        else if (type == AVE)
-            return initAvePoolingHalide(inputs);
-        else
-            return Ptr<BackendNode>();
-    }
 
 #ifdef HAVE_CANN
-    virtual Ptr<BackendNode> initCann(const std::vector<Ptr<BackendWrapper> > &inputsWrapper, const int index, const std::vector<Ptr<BackendNode> >& nodes) CV_OVERRIDE
+    virtual Ptr<BackendNode> initCann(const std::vector<Ptr<BackendWrapper> > &inputs,
+                                      const std::vector<Ptr<BackendWrapper> > &outputs,
+                                      const std::vector<Ptr<BackendNode> >& nodes) CV_OVERRIDE
     {
-        auto x = inputsWrapper[0].dynamicCast<CannBackendWrapper>();
+        auto x = inputs[0].dynamicCast<CannBackendWrapper>();
         auto op_x = nodes[0].dynamicCast<CannBackendNode>()->getOp();
         auto x_desc = x->getTensorDesc();
         auto output_desc = std::make_shared<ge::TensorDesc>(ge::Shape(), ge::FORMAT_NCHW, ge::DT_FLOAT);
 
-        std::string op_name_base = cv::format("pooling_%d", index);
         if (type == MAX)
         {
-            std::string op_name = cv::format("max_%s", op_name_base.c_str());
-            auto op = std::make_shared<ge::op::MaxPoolV3>(op_name);
+            auto op = std::make_shared<ge::op::MaxPoolV3>(name);
 
             // set attributes
             op->set_attr_ksize(ge::Operator::OpListInt(
@@ -580,7 +553,7 @@ public:
             op->set_attr_ceil_mode(ceilMode);
 
             // set inputs
-            op->set_input_x_by_name(*op_x, "y");
+            op->set_input_x_by_name(*op_x, x->name.c_str());
             op->update_input_desc_x(*x_desc);
             // set outputs
             op->update_output_desc_y(*output_desc);
@@ -589,8 +562,7 @@ public:
         }
         else if (type == AVE)
         {
-            std::string op_name = cv::format("avg_%s", op_name_base.c_str());
-            auto op = std::make_shared<ge::op::AvgPoolV2>(op_name);
+            auto op = std::make_shared<ge::op::AvgPoolV2>(name);
 
             // set attributes
             op->set_attr_ksize(ge::Operator::OpListInt(
@@ -612,7 +584,7 @@ public:
             op->set_attr_exclusive(cann_exclusive);
 
             // set inputs
-            op->set_input_x_by_name(*op_x, "y");
+            op->set_input_x_by_name(*op_x, x->name.c_str());
             op->update_input_desc_x(*x_desc);
             // set outputs
             op->update_output_desc_y(*output_desc);
@@ -631,20 +603,20 @@ public:
         CV_Assert_N((inputs.size() == 1 && (type == MAX || type == AVE || type == SUM)) || inputs.size() == 2, nodes.size() == inputs.size());
         auto& ieInpNode = nodes[0].dynamicCast<InfEngineNgraphNode>()->node;
 
-        ngraph::op::PadType pad_type = ngraph::op::PadType::EXPLICIT;
+        ov::op::PadType pad_type = ov::op::PadType::EXPLICIT;
         if (!padMode.empty())
-            pad_type = padMode == "VALID" ? ngraph::op::PadType::VALID : ngraph::op::PadType::SAME_UPPER;
+            pad_type = padMode == "VALID" ? ov::op::PadType::VALID : ov::op::PadType::SAME_UPPER;
 
-        auto rounding_type = ceilMode ? ngraph::op::RoundingType::CEIL : ngraph::op::RoundingType::FLOOR;
+        auto rounding_type = ceilMode ? ov::op::RoundingType::CEIL : ov::op::RoundingType::FLOOR;
         if (type == AVE) {
             auto exclude_pad = !avePoolPaddedArea;
-            auto ave_pool = std::make_shared<ngraph::op::v1::AvgPool>(ieInpNode, ngraph::Strides(strides),
-                            ngraph::Shape(pads_begin), ngraph::Shape(pads_end), ngraph::Shape(kernel_size),
+            auto ave_pool = std::make_shared<ov::op::v1::AvgPool>(ieInpNode, ov::Strides(strides),
+                            ov::Shape(pads_begin), ov::Shape(pads_end), ov::Shape(kernel_size),
                             exclude_pad, rounding_type, pad_type);
             return Ptr<BackendNode>(new InfEngineNgraphNode(ave_pool));
         }
         else if (type == SUM) {
-            ngraph::Shape inpShape = ieInpNode->get_shape();
+            ov::Shape inpShape = ieInpNode.get_shape();
             CV_Assert(inpShape.size() == 2 + kernel_size.size());
             std::vector<int64_t> axes;
             for (size_t i = 0; i < kernel_size.size(); i++)
@@ -652,25 +624,33 @@ public:
                 if (inpShape[2 + i] == kernel_size[i])
                     axes.push_back(2 + i);
             }
-            auto reduction_axes = std::make_shared<ngraph::op::Constant>(ngraph::element::i64, ngraph::Shape{axes.size()}, axes);
-            auto reduce_sum = std::make_shared<ngraph::op::v1::ReduceSum>(ieInpNode, reduction_axes, true);
+            auto reduction_axes = std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{axes.size()}, axes);
+            auto reduce_sum = std::make_shared<ov::op::v1::ReduceSum>(ieInpNode, reduction_axes, true);
             return Ptr<BackendNode>(new InfEngineNgraphNode(reduce_sum));
         }
         else if (type == MAX) {
-            auto max_pool = std::make_shared<ngraph::op::v1::MaxPool>(ieInpNode, ngraph::Strides(strides),
-                            ngraph::Shape(pads_begin), ngraph::Shape(pads_end), ngraph::Shape(kernel_size),
-                            rounding_type, pad_type);
+            std::shared_ptr<ov::Node> max_pool;
+            if (computeMaxIdx) {
+                std::vector<size_t> dilations(kernel_size.size(), 1);
+                max_pool = std::make_shared<ov::op::v8::MaxPool>(ieInpNode, ov::Strides(strides), ov::Strides(dilations),
+                                ov::Shape(pads_begin), ov::Shape(pads_end), ov::Shape(kernel_size),
+                                rounding_type, pad_type);
+            } else {
+                max_pool = std::make_shared<ov::op::v1::MaxPool>(ieInpNode, ov::Strides(strides),
+                                ov::Shape(pads_begin), ov::Shape(pads_end), ov::Shape(kernel_size),
+                                rounding_type, pad_type);
+            }
             return Ptr<BackendNode>(new InfEngineNgraphNode(max_pool));
         }
         else if (type == ROI) {
             auto& coords = nodes[1].dynamicCast<InfEngineNgraphNode>()->node;
-            auto roi = std::make_shared<ngraph::op::ROIPooling>(ieInpNode, coords,
-                       ngraph::Shape{(size_t)pooledSize.height, (size_t)pooledSize.width}, spatialScale, "max");
+            auto roi = std::make_shared<ov::op::v0::ROIPooling>(ieInpNode, coords,
+                       ov::Shape{(size_t)pooledSize.height, (size_t)pooledSize.width}, spatialScale, "max");
             return Ptr<BackendNode>(new InfEngineNgraphNode(roi));
         }
         else if (type == PSROI) {
             auto& coords = nodes[1].dynamicCast<InfEngineNgraphNode>()->node;
-            auto psroi = std::make_shared<ngraph::op::PSROIPooling>(ieInpNode, coords,
+            auto psroi = std::make_shared<ov::op::v0::PSROIPooling>(ieInpNode, coords,
                          (size_t)psRoiOutChannels, (size_t)pooledSize.width, spatialScale, 1, 1, "average");
             return Ptr<BackendNode>(new InfEngineNgraphNode(psroi));
         }
@@ -887,18 +867,18 @@ public:
                 {
                     int pad_d_begin = (pads_begin.size() == 3) ? pads_begin[0] : 0;
                     dstart = d0 * stride_d - pad_d_begin;
-                    dend = min(dstart + kernel_d, (int)(inp_depth + pads_end[0]));
+                    dend = std::min(dstart + kernel_d, (int)(inp_depth + pads_end[0]));
 
                     ystart = y0 * stride_h - pad_t;
-                    yend = min(ystart + kernel_h, inp_height + pad_b);
+                    yend = std::min(ystart + kernel_h, inp_height + pad_b);
                     srcData = src->ptr<float>(n, c);
                 }
                 int ddelta = dend - dstart;
-                dstart = max(dstart, 0);
-                dend = min(dend, inp_depth);
+                dstart = std::max(dstart, 0);
+                dend = std::min(dend, inp_depth);
                 int ydelta = yend - ystart;
-                ystart = max(ystart, 0);
-                yend = min(yend, inp_height);
+                ystart = std::max(ystart, 0);
+                yend = std::min(yend, inp_height);
                 float *dstData = &dst->ptr<float>(n, c, d0)[y0 * width];
                 float *dstMaskData = mask->data ? &mask->ptr<float>(n, c, d0)[y0 * width] : 0;
 
@@ -910,8 +890,8 @@ public:
                     for( ; x0 < x1; x0++ )
                     {
                         int xstart = x0 * stride_w - pad_l;
-                        int xend = min(xstart + kernel_w, inp_width);
-                        xstart = max(xstart, 0);
+                        int xend = std::min(xstart + kernel_w, inp_width);
+                        xstart = std::max(xstart, 0);
                         if (xstart >= xend || ystart >= yend)
                         {
                             dstData[x0] = 0;
@@ -929,25 +909,25 @@ public:
                                 v_float32x4 max_idx0 = v_setall_f32(-1.f);
                                 v_float32x4 max_idx1 = max_idx0;
                                 int index0 = ystart * inp_width + xstart;
-                                v_float32x4 idx0 = idx00 + v_setall_f32((float)index0);
-                                v_float32x4 idx1 = idx0 + v_setall_f32((float)(stride_w*4));
+                                v_float32x4 idx0 = v_add(idx00, v_setall_f32((float)index0));
+                                v_float32x4 idx1 = v_add(idx0, v_setall_f32((float)(stride_w * 4)));
 
                                 for (int y = ystart; y < yend; ++y)
                                 {
-                                    for (int x = xstart; x < xend; ++x, idx0 += ones, idx1 += ones)
+                                    for (int x = xstart; x < xend; ++x, idx0 = v_add(idx0, ones), idx1 = v_add(idx1, ones))
                                     {
                                         const int index = y * inp_width + x;
                                         v_float32x4 v0(srcData[index], srcData[index + stride_w],
                                                        srcData[index + stride_w*2], srcData[index + stride_w*3]);
                                         v_float32x4 v1(srcData[index + stride_w*4], srcData[index + stride_w*5],
                                                        srcData[index + stride_w*6], srcData[index + stride_w*7]);
-                                        max_idx0 = v_select(v0 > max_val0, idx0, max_idx0);
-                                        max_idx1 = v_select(v1 > max_val1, idx1, max_idx1);
+                                        max_idx0 = v_select(v_gt(v0, max_val0), idx0, max_idx0);
+                                        max_idx1 = v_select(v_gt(v1, max_val1), idx1, max_idx1);
                                         max_val0 = v_max(max_val0, v0);
                                         max_val1 = v_max(max_val1, v1);
                                     }
-                                    idx0 += idx_delta;
-                                    idx1 += idx_delta;
+                                    idx0 = v_add(idx0, idx_delta);
+                                    idx1 = v_add(idx1, idx_delta);
                                 }
                                 v_store(dstData + x0, max_val0);
                                 v_store(dstData + x0 + 4, max_val1);
@@ -1078,10 +1058,10 @@ public:
                     for( ; x0 < x1; ++x0)
                     {
                         int xstart = x0 * stride_w - pad_l;
-                        int xend = min(xstart + kernel_w, inp_width + pad_r);
+                        int xend = std::min(xstart + kernel_w, inp_width + pad_r);
                         int xdelta = xend - xstart;
-                        xstart = max(xstart, 0);
-                        xend = min(xend, inp_width);
+                        xstart = std::max(xstart, 0);
+                        xend = std::min(xend, inp_width);
                         float inv_kernel_area = avePoolPaddedArea ? xdelta * ydelta * ddelta :
                                                 ((dend - dstart) * (yend - ystart) * (xend - xstart));
                         inv_kernel_area = poolingType == AVE ? 1.0 / inv_kernel_area : 1.0;
@@ -1100,12 +1080,12 @@ public:
                                                    srcData[index + stride_w*2], srcData[index + stride_w*3]);
                                     v_float32x4 v1(srcData[index + stride_w*4], srcData[index + stride_w*5],
                                                    srcData[index + stride_w*6], srcData[index + stride_w*7]);
-                                    sum_val0 += v0;
-                                    sum_val1 += v1;
+                                    sum_val0 = v_add(sum_val0, v0);
+                                    sum_val1 = v_add(sum_val1, v1);
                                 }
                             }
-                            v_store(dstData + x0, sum_val0*ikarea);
-                            v_store(dstData + x0 + 4, sum_val1*ikarea);
+                            v_store(dstData + x0, v_mul(sum_val0, ikarea));
+                            v_store(dstData + x0 + 4, v_mul(sum_val1, ikarea));
                             x0 += 7;
                         }
                         else
@@ -1144,8 +1124,8 @@ public:
                     {
                         int xstart = xstartROI + x0 * roiRatio;
                         int xend = xstartROI + std::ceil((x0 + 1) * roiRatio);
-                        xstart = max(xstart, 0);
-                        xend = min(xend, inp_width);
+                        xstart = std::max(xstart, 0);
+                        xend = std::min(xend, inp_width);
                         if (xstart >= xend || ystart >= yend)
                         {
                             dstData[x0] = 0;
@@ -1176,8 +1156,8 @@ public:
                     {
                         int xstart = (int)std::floor(xstartROI + x0 * roiRatio);
                         int xend = (int)std::ceil(xstartROI + (x0 + 1) * roiRatio);
-                        xstart = max(xstart, 0);
-                        xend = min(xend, inp_width);
+                        xstart = std::max(xstart, 0);
+                        xend = std::min(xend, inp_width);
                         if (xstart >= xend || ystart >= yend)
                         {
                             dstData[x0] = 0;
@@ -1214,6 +1194,67 @@ public:
         PoolingInvoker::run(src, rois, dst, mask, kernel_size, strides, pads_begin, pads_end, avePoolPaddedArea, type, spatialScale, computeMaxIdx, nstripes);
     }
 
+    void globalPoolBlock(const Mat& inp, Mat& out) const
+    {
+        CV_Assert_N(inp.type() == CV_32F, inp.isContinuous(), out.isContinuous());
+        if (out.total() == 0)
+            return;
+        const int C0 = inp.size[inp.dims - 1], NC1 = inp.size[0]*inp.size[1];
+        const size_t planesize = inp.total()/((size_t)NC1*C0);
+        CV_CheckGT(planesize, (size_t)0, "Global pooling: only the batch dimension can be empty");
+        CV_Assert(out.total() == (size_t)NC1*C0);
+        const float scale = (float)(1.0/planesize);
+        const bool isMax = type == MAX;
+
+        parallel_for_(Range(0, NC1), [&](const Range& r) {
+            for (int i = r.start; i < r.end; i++) {
+                const float* x = inp.ptr<float>() + (size_t)i*planesize*C0;
+                float* y = out.ptr<float>() + (size_t)i*C0;
+                if (isMax) {
+                    reduceBlockPlane<true>(x, y, planesize, C0);
+                } else {
+                    reduceBlockPlane<false>(x, y, planesize, C0);
+                    for (int k = 0; k < C0; k++)
+                        y[k] *= scale;
+                }
+            }
+        });
+    }
+
+    // each of the C0 lanes is reduced over the plane in pixel order
+    template<bool isMax>
+    static void reduceBlockPlane(const float* x, float* y, size_t planesize, int C0)
+    {
+#if (CV_SIMD || CV_SIMD_SCALABLE)
+        const int vl = VTraits<v_float32>::vlanes();
+        if (C0 == vl*2) {
+            v_float32 a0 = vx_load(x), a1 = vx_load(x + vl);
+            for (size_t p = 1; p < planesize; p++) {
+                const float* xp = x + p*C0;
+                a0 = isMax ? v_max(a0, vx_load(xp)) : v_add(a0, vx_load(xp));
+                a1 = isMax ? v_max(a1, vx_load(xp + vl)) : v_add(a1, vx_load(xp + vl));
+            }
+            v_store(y, a0);
+            v_store(y + vl, a1);
+            return;
+        }
+        if (C0 == vl) {
+            v_float32 a0 = vx_load(x);
+            for (size_t p = 1; p < planesize; p++)
+                a0 = isMax ? v_max(a0, vx_load(x + p*C0)) : v_add(a0, vx_load(x + p*C0));
+            v_store(y, a0);
+            return;
+        }
+#endif
+        for (int k = 0; k < C0; k++)
+            y[k] = x[k];
+        for (size_t p = 1; p < planesize; p++) {
+            const float* xp = x + p*C0;
+            for (int k = 0; k < C0; k++)
+                y[k] = isMax ? std::max(y[k], xp[k]) : y[k] + xp[k];
+        }
+    }
+
     void roiPooling(const Mat &src, const Mat &rois, Mat &dst)
     {
         const int nstripes = getNumThreads();
@@ -1225,142 +1266,6 @@ public:
         PoolingInvoker::run(src, rois, dst, mask, kernel_size, strides, pads_begin, pads_end, avePoolPaddedArea, type, spatialScale, computeMaxIdx, nstripes);
     }
 
-    virtual Ptr<BackendNode> initMaxPoolingHalide(const std::vector<Ptr<BackendWrapper> > &inputs)
-    {
-#ifdef HAVE_HALIDE
-        Halide::Buffer<float> inputBuffer = halideBuffer(inputs[0]);
-        const int inWidth = inputBuffer.width();
-        const int inHeight = inputBuffer.height();
-        const HALIDE_DIFF_T kernelHeight = (HALIDE_DIFF_T)kernel_size[0];
-        const HALIDE_DIFF_T kernelWidth = (HALIDE_DIFF_T)kernel_size[1];
-        const HALIDE_DIFF_T strideHeight = (HALIDE_DIFF_T)strides[0];
-        const HALIDE_DIFF_T strideWidth = (HALIDE_DIFF_T)strides[1];
-        const HALIDE_DIFF_T paddingTop = (HALIDE_DIFF_T)pads_begin[0];
-        const HALIDE_DIFF_T paddingLeft = (HALIDE_DIFF_T)pads_begin[1];
-
-        Halide::Var x("x"), y("y"), c("c"), n("n");
-        Halide::Func top = (name.empty() ? Halide::Func() : Halide::Func(name));
-        Halide::RDom r(0, kernelWidth, 0, kernelHeight);
-        Halide::Expr kx, ky;
-        if(paddingLeft || paddingTop)
-        {
-            kx = clamp(x * strideWidth + r.x - paddingLeft, 0, inWidth - 1);
-            ky = clamp(y * strideHeight + r.y - paddingTop, 0, inHeight - 1);
-        }
-        else
-        {
-            kx = min(x * strideWidth + r.x, inWidth - 1);
-            ky = min(y * strideHeight + r.y, inHeight - 1);
-        }
-
-        // Halide::argmax returns tuple (r.x, r.y, max).
-        Halide::Tuple res = argmax(inputBuffer(kx, ky, c, n));
-
-        if (!computeMaxIdx)
-        {
-            top(x, y, c, n) = res[2];
-            return Ptr<BackendNode>(new HalideBackendNode(top));
-        }
-
-        // Compute offset from argmax in range [0, kernel_size).
-        Halide::Expr max_index;
-        if(paddingLeft || paddingTop)
-        {
-            max_index = clamp(y * strideHeight + res[1] - paddingTop,
-                              0, inHeight - 1) * inWidth +
-                        clamp(x * strideWidth + res[0] - paddingLeft,
-                              0, inWidth - 1);
-        }
-        else
-        {
-            max_index = min(y * strideHeight + res[1], inHeight - 1) * inWidth +
-                        min(x * strideWidth + res[0], inWidth - 1);
-        }
-        top(x, y, c, n) = { res[2], Halide::cast<float>(max_index) };
-        return Ptr<BackendNode>(new HalideBackendNode(top));
-#endif  // HAVE_HALIDE
-        return Ptr<BackendNode>();
-    }
-
-    virtual Ptr<BackendNode> initAvePoolingHalide(const std::vector<Ptr<BackendWrapper> > &inputs)
-    {
-#ifdef HAVE_HALIDE
-        Halide::Buffer<float> inputBuffer = halideBuffer(inputs[0]);
-
-        const int inW = inputBuffer.width(), inH = inputBuffer.height();
-        const HALIDE_DIFF_T kernelHeight = (HALIDE_DIFF_T)kernel_size[0];
-        const HALIDE_DIFF_T kernelWidth = (HALIDE_DIFF_T)kernel_size[1];
-        const HALIDE_DIFF_T strideHeight = (HALIDE_DIFF_T)strides[0];
-        const HALIDE_DIFF_T strideWidth = (HALIDE_DIFF_T)strides[1];
-        if ((inW - kernelWidth) % strideWidth || (inH - kernelHeight) % strideHeight)
-        {
-            CV_Error(cv::Error::StsNotImplemented,
-                     "Halide backend for average pooling with partial "
-                     "kernels is not implemented");
-        }
-
-        const float norm = 1.0f / (kernelWidth * kernelHeight);
-
-        Halide::Var x("x"), y("y"), c("c"), n("n");
-        Halide::Func top = (name.empty() ? Halide::Func() : Halide::Func(name));
-        Halide::RDom r(0, kernelWidth, 0, kernelHeight);
-        top(x, y, c, n) = sum(
-            inputBuffer(x * strideWidth + r.x,
-                        y * strideHeight + r.y, c, n)) * norm;
-        return Ptr<BackendNode>(new HalideBackendNode(top));
-#endif  // HAVE_HALIDE
-        return Ptr<BackendNode>();
-    }
-
-    virtual void applyHalideScheduler(Ptr<BackendNode>& node,
-                                      const std::vector<Mat*> &inputs,
-                                      const std::vector<Mat> &outputs,
-                                      int targetId) const CV_OVERRIDE
-    {
-#ifdef  HAVE_HALIDE
-        if (targetId != DNN_TARGET_CPU)
-        {
-            Layer::applyHalideScheduler(node, inputs, outputs, targetId);
-            return;
-        }
-        Halide::Var x("x"), y("y"), c("c"), n("n"), tile("tile"),
-                    xi("xi"), yi("yi"), ci("ci"), xo("xo"), yo("yo"), co("co");
-        Halide::Func& top = node.dynamicCast<HalideBackendNode>()->funcs.back();
-
-        int outW, outH, outC, outN;
-        getCanonicalSize(outputs[0].size, &outW, &outH, &outC, &outN);
-
-        if (outW < 8 || outH < 8)
-        {
-            if (outC > 8)
-                top.split(c, co, ci, 8)
-                   .fuse(x, y, tile).fuse(co, tile, tile).fuse(n, tile, tile)
-                   .parallel(tile)
-                   .vectorize(ci);
-            else
-            {
-                top.fuse(y, c, tile).fuse(n, tile, tile)
-                   .parallel(tile);
-                if (outW > 1)
-                    top.vectorize(x);
-            }
-        }
-        else
-        {
-            if (outC > 8)
-                top.split(x, xo, xi, 8).split(y, yo, yi, 8).split(c, co, ci, 8)
-                   .fuse(xo, yo, tile).fuse(co, tile, tile).fuse(n, tile, tile)
-                   .parallel(tile)
-                   .vectorize(xi);
-            else
-                top.split(x, xo, xi, 8).split(y, yo, yi, 8)
-                   .fuse(xo, yo, tile).fuse(c, tile, tile).fuse(n, tile, tile)
-                   .parallel(tile)
-                   .vectorize(xi);
-        }
-#endif  // HAVE_HALIDE
-    }
-
     bool getMemoryShapes(const std::vector<MatShape> &inputs,
                          const int requiredOutputs,
                          std::vector<MatShape> &outputs,
@@ -1368,19 +1273,33 @@ public:
     {
         CV_Assert(inputs.size() != 0);
 
+        if (inputs[0].layout == DATA_LAYOUT_BLOCK) {
+            MatShape outShape = inputs[0];
+            for (int i = 2; i < outShape.dims - 1; i++)
+                outShape[i] = 1;
+            outputs.assign(1, outShape);
+            return false;
+        }
+
         bool isPool1D = inputs[0].size() == 3;
         std::vector<int> inpShape(inputs[0].begin() + 2, inputs[0].end());
         std::vector<int> outShape(inputs[0].begin(), inputs[0].begin() + 2);
 
         std::vector<size_t> local_kernel;
         if (globalPooling) {
-            for (int i = 0; i < inpShape.size(); i++) {
-                int idx = isGlobalPooling.size() - inpShape.size() + i;
+            CV_CheckLE(inpShape.size(), isGlobalPooling.size(), "");
+            for (size_t i = 0; i < inpShape.size(); i++) {
+                size_t idx = isGlobalPooling.size() - inpShape.size() + i;
                 local_kernel.push_back(isGlobalPooling[idx] ? inpShape[i] : kernel_size[idx]);
             }
         } else {
             local_kernel = kernel_size;
         }
+
+        std::vector<size_t> local_pads_begin = pads_begin, local_pads_end = pads_end;
+        std::vector<size_t> local_strides = strides;
+        if (globalPooling)
+            expandGlobalPoolingParams(local_pads_begin, local_pads_end, local_strides, inpShape.size());
 
         if (type == ROI || type == PSROI)
         {
@@ -1399,13 +1318,13 @@ public:
             {
                 size_t addedDims = isPool1D? inpShape.size() : local_kernel.size();
                 CV_CheckLE(addedDims, inpShape.size(), "");
-                CV_CheckLE(addedDims, pads_begin.size(), "");
-                CV_CheckLE(addedDims, pads_end.size(), "");
+                CV_CheckLE(addedDims, local_pads_begin.size(), "");
+                CV_CheckLE(addedDims, local_pads_end.size(), "");
                 CV_CheckLE(addedDims, local_kernel.size(), "");
-                CV_CheckLE(addedDims, strides.size(), "");
+                CV_CheckLE(addedDims, local_strides.size(), "");
                 for (int i = 0; i < addedDims; i++)
                 {
-                    float dst = (float) (inpShape[i] + pads_begin[i] + pads_end[i] - local_kernel[i]) / strides[i];
+                    float dst = (float) (inpShape[i] + local_pads_begin[i] + local_pads_end[i] - local_kernel[i]) / local_strides[i];
                     CV_CheckGE(dst, 0.0f, "");
                     outShape.push_back(1 + (ceilMode ? ceil(dst) : floor(dst)));
                 }
@@ -1413,13 +1332,13 @@ public:
                 // If we have padding, ensure that the last pooling starts strictly
                 // inside the image (instead of at the padding); otherwise clip the last.
                 for (int i = 0; i < addedDims; i++) {
-                    if (pads_end[i] && (outShape[2 + i] - 1) * strides[i] >= inpShape[i] + pads_end[i]) {
+                    if (local_pads_end[i] && (outShape[2 + i] - 1) * local_strides[i] >= inpShape[i] + local_pads_end[i]) {
                         --outShape[2 + i];
-                        CV_Assert((outShape[2 + i] - 1) * strides[i] < inpShape[i] + pads_end[i]);
+                        CV_Assert((outShape[2 + i] - 1) * local_strides[i] < inpShape[i] + local_pads_end[i]);
                     }
                 }
             } else {
-                getConvPoolOutParams(inpShape, local_kernel, strides, padMode,
+                getConvPoolOutParams(inpShape, local_kernel, local_strides, padMode,
                                      std::vector<size_t>(local_kernel.size(), 1), outShape);
             }
         }
@@ -1438,9 +1357,42 @@ public:
         int numOutputs = requiredOutputs ? requiredOutputs : (type == MAX ? 2 : 1);
         CV_Assert(numOutputs == 1 || (numOutputs == 2 && type == MAX));
 
-        outputs.assign(numOutputs, outShape);
+        outputs.assign(numOutputs, MatShape(outShape));
 
         return false;
+    }
+
+    virtual void getTypes(const std::vector<MatType>& inputs,
+        const int requiredOutputs,
+        const int requiredInternals,
+        std::vector<MatType>& outputs,
+        std::vector<MatType>& internals) const CV_OVERRIDE
+    {
+        CV_Assert(inputs.size());
+        if (preferableTarget == DNN_TARGET_OPENCL_FP16)
+            CV_CheckType(inputs[0], inputs[0] == CV_16F, "");
+        else
+            CV_CheckType(inputs[0], inputs[0] == CV_32F, "");
+
+        outputs.push_back(inputs[0]);
+        if (type == MAX && requiredOutputs == 2) {
+            outputs.push_back(CV_64S);
+        }
+    }
+
+    // global average/max pooling reduces each channel on its own, so block input can stay
+    int getLayouts(const std::vector<DataLayout>& actualInputs,
+                   std::vector<DataLayout>& desiredInputs,
+                   const int requiredOutputs,
+                   std::vector<DataLayout>& outputs) const CV_OVERRIDE
+    {
+        bool block = actualInputs.size() == 1 && actualInputs[0] == DATA_LAYOUT_BLOCK &&
+                     (type == MAX || type == AVE) && requiredOutputs == 1 &&
+                     isGlobalPooling[0] && isGlobalPooling[1] && isGlobalPooling[2];
+        DataLayout layout = block ? DATA_LAYOUT_BLOCK : DATA_LAYOUT_UNKNOWN;
+        desiredInputs.assign(actualInputs.size(), layout);
+        outputs.assign(requiredOutputs, layout);
+        return block ? getNetImpl(this)->defaultC0 : 0;
     }
 
     bool updateMemoryShapes(const std::vector<MatShape> &inputs) CV_OVERRIDE
@@ -1449,23 +1401,6 @@ public:
         CV_Assert(inputs[0][dims - 1] > 0 && inputs[0][dims - 2] > 0);
         shapesInitialized = true;
         return true;
-    }
-
-    virtual bool tryQuantize(const std::vector<std::vector<float> > &scales,
-                             const std::vector<std::vector<int> > &zeropoints, LayerParams& params) CV_OVERRIDE
-    {
-        if (type == MAX && !computeMaxIdx)
-        {
-            return true;
-        }
-        else if (type == AVE || type == SUM)
-        {
-            float multiplier = scales[0][0] / scales[1][0];
-            params.set("multiplier", multiplier);
-            params.set("input_zeropoint", zeropoints[0][0]);
-            return true;
-        }
-        return false;
     }
 
     virtual int64 getFLOPS(const std::vector<MatShape> &inputs,

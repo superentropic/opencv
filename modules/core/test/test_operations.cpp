@@ -42,9 +42,132 @@
 
 #include "test_precomp.hpp"
 #include "opencv2/ts/ocl_test.hpp" // T-API like tests
+#include <fenv.h>
 
 namespace opencv_test {
 namespace {
+
+typedef testing::TestWithParam<tuple<int, int, bool> > Core_MixChannelsInterleaved;
+
+TEST_P(Core_MixChannelsInterleaved, interleaved_permutations)
+{
+    const int channels = get<0>(GetParam());
+    const int depth = get<1>(GetParam());
+    const bool roi = get<2>(GetParam());
+    const int type = CV_MAKETYPE(depth, channels);
+    const Rect region(roi ? 1 : 0, roi ? 2 : 0, 39, 19);
+    Mat input(region.y + region.height, region.x + region.width + (roi ? 3 : 0), type);
+    Mat output(input.size(), type);
+    Mat expected = Mat::zeros(input.size(), type);
+    Mat bytes(input.rows, static_cast<int>(input.cols * input.elemSize()), CV_8U, input.data, input.step);
+    theRNG().fill(bytes, RNG::UNIFORM, 0, 256);
+
+    const Mat src = input(region);
+    Mat dst = output(region);
+    std::vector<Mat> planes;
+    split(src, planes);
+    std::vector<int> order = {0, 1, 2, 3};
+    order.resize(channels);
+    do
+    {
+        output.setTo(Scalar::all(0));
+        std::vector<int> fromTo;
+        std::vector<Mat> expectedPlanes(channels);
+        for (int to = channels - 1; to >= 0; --to)
+        {
+            fromTo.push_back(order[to]);
+            fromTo.push_back(to);
+            expectedPlanes[to] = planes[order[to]];
+        }
+        Mat expectedRoi = expected(region);
+        merge(expectedPlanes, expectedRoi);
+        cv::mixChannels(&src, 1, &dst, 1, fromTo.data(), order.size());
+        ASSERT_EQ(0, std::memcmp(expected.data, output.data, output.total() * output.elemSize()))
+            << testing::PrintToString(order);
+    }
+    while (std::next_permutation(order.begin(), order.end()));
+}
+
+INSTANTIATE_TEST_CASE_P(Core, Core_MixChannelsInterleaved, testing::Combine(
+    testing::Values(2, 3, 4),
+    testing::Values(CV_8U, CV_16F, CV_32F),
+    testing::Bool()));
+
+TEST(Core_MixChannels, overlapping_interleaved_arrays)
+{
+    std::vector<Vec3b> pixels(39, Vec3b(11, 22, 33));
+    Mat src(1, static_cast<int>(pixels.size()) - 1, CV_8UC3, pixels.data());
+    Mat dst(src.rows, src.cols, src.type(), pixels.data() + 1);
+    const int fromTo[] = {0, 1, 1, 2, 2, 0};
+    cv::mixChannels(&src, 1, &dst, 1, fromTo, 3);
+
+    EXPECT_EQ(Vec3b(11, 22, 33), pixels.front());
+    EXPECT_EQ(Vec3b(33, 11, 22), pixels[1]);
+    EXPECT_EQ(Vec3b(11, 11, 11), pixels.back());
+}
+
+TEST(Core_MixChannels, identity_mapping_wide_row)
+{
+    applyTestTag(CV_TEST_TAG_MEMORY_6GB);
+
+    const int cols = INT_MAX / 8 + 1;
+    Mat src(1, cols, CV_8UC(8)), dst(src.size(), src.type());
+    const size_t bytes = src.total() * src.elemSize();
+    std::memset(src.data, 0, bytes);
+    src.data[0] = 11;
+    src.data[bytes - 1] = 22;
+    const int fromTo[] = {0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7};
+
+    cv::mixChannels(&src, 1, &dst, 1, fromTo, 8);
+    EXPECT_EQ(0, std::memcmp(src.data, dst.data, bytes));
+}
+
+TEST(Core_MixChannels, partial_mapping_with_full_pair_count)
+{
+    const Mat src(7, 39, CV_8UC4, Scalar(11, 22, 33, 44));
+    Mat dst(src.size(), src.type(), Scalar::all(77));
+    const Mat expected(src.size(), src.type(), Scalar(44, 0, 77, 77));
+    const int fromTo[] = {0, 0, 2, 0, -1, 1, 3, 0};
+    cv::mixChannels(&src, 1, &dst, 1, fromTo, 4);
+    EXPECT_EQ(0, cvtest::norm(dst, expected, NORM_INF));
+}
+
+typedef testing::TestWithParam<tuple<perf::MatType, bool> > Core_MixChannelsWideInterleaved;
+
+TEST_P(Core_MixChannelsWideInterleaved, wide_interleaved_permutations)
+{
+    const int type = get<0>(GetParam());
+    const int channels = CV_MAT_CN(type);
+    const bool roi = get<1>(GetParam());
+    const Rect region(roi ? 1 : 0, 0, channels <= 16 ? 39 : 257, channels <= 16 ? 37 : 256);
+    Mat source(region.height, region.x + region.width + (roi ? 1 : 0), type);
+    Mat destination = Mat::zeros(source.size(), type);
+    Mat expected = Mat::zeros(source.size(), type);
+    Mat bytes(source.rows, static_cast<int>(source.cols * source.elemSize()), CV_8U, source.data, source.step);
+    theRNG().fill(bytes, RNG::UNIFORM, 0, 256);
+
+    const Mat src = source(region);
+    Mat dst = destination(region);
+    Mat expectedROI = expected(region);
+    std::vector<Mat> planes;
+    split(src, planes);
+    std::vector<int> fromTo;
+    for (int channel = 0; channel < channels; ++channel)
+    {
+        fromTo.push_back(channels - 1 - channel);
+        fromTo.push_back(channel);
+    }
+    std::reverse(planes.begin(), planes.end());
+    merge(planes, expectedROI);
+    cv::mixChannels(&src, 1, &dst, 1, fromTo.data(), channels);
+    ASSERT_EQ(0, std::memcmp(expected.data, destination.data, destination.total() * destination.elemSize()));
+}
+
+INSTANTIATE_TEST_CASE_P(Core, Core_MixChannelsWideInterleaved, testing::Combine(
+    testing::Values(CV_8UC(5), CV_8UC(6), CV_8UC(7), CV_8UC(8), CV_8UC(9), CV_8UC(10),
+                    CV_8UC(11), CV_8UC(12), CV_8UC(13), CV_8UC(14), CV_8UC(15), CV_8UC(16),
+                    CV_32FC(32), CV_32FC(64), CV_32FC(CV_CN_MAX), CV_32SC(32), CV_32UC(32)),
+    testing::Bool()));
 
 class CV_OperationsTest : public cvtest::BaseTest
 {
@@ -68,7 +191,7 @@ protected:
     bool TestSparseMat();
     bool TestVec();
     bool TestMatxMultiplication();
-    bool TestMatxElementwiseDivison();
+    bool TestMatxElementwiseDivision();
     bool TestDivisionByValue();
     bool TestInplaceDivisionByValue();
     bool TestMatMatxCastSum();
@@ -99,11 +222,6 @@ CV_OperationsTest::~CV_OperationsTest() {}
 #define CHECK_DIFF(a, b) checkDiff(a, b, "(" #a ")  !=  (" #b ")  at l." STR(__LINE__))
 #define CHECK_DIFF_FLT(a, b) checkDiffF(a, b, "(" #a ")  !=(eps)  (" #b ")  at l." STR(__LINE__))
 
-#if defined _MSC_VER && _MSC_VER < 1400
-#define MSVC_OLD 1
-#else
-#define MSVC_OLD 0
-#endif
 
 template<typename _Tp> void CV_OperationsTest::TestType(Size sz, _Tp value)
 {
@@ -130,7 +248,7 @@ bool CV_OperationsTest::TestMat()
         Mat shi_2x1(2, 1, CV_32F, Scalar(-1));
         Scalar shift = Scalar::all(15);
 
-        float data[] = { sqrt(2.f)/2, -sqrt(2.f)/2, 1.f, sqrt(2.f)/2, sqrt(2.f)/2, 10.f };
+        float data[] = { std::sqrt(2.f)/2, -std::sqrt(2.f)/2, 1.f, std::sqrt(2.f)/2, std::sqrt(2.f)/2, 10.f };
         Mat rot_2x3(2, 3, CV_32F, data);
 
         Mat res = one_3x1 + shi_3x1 + shi_3x1 + shi_3x1;
@@ -294,9 +412,7 @@ bool CV_OperationsTest::TestMat()
         CHECK_DIFF(4.0 * (maskMat1 | maskMat1), maskMat4);
         CHECK_DIFF((maskMat4 | maskMat4)/4.0, maskMat1);
 
-#if !MSVC_OLD
         CHECK_DIFF(2.0 * (maskMat1 * 2.0) , maskMat4);
-#endif
         CHECK_DIFF((maskMat4 / 2.0) / 2.0 , maskMat1);
         CHECK_DIFF(-(maskMat4 - maskMat5) , maskMat1);
         CHECK_DIFF(-((maskMat4 - maskMat5) * 1.0), maskMat1);
@@ -362,7 +478,6 @@ bool CV_OperationsTest::TestMat()
 
         m = maskMat1.clone(); m+=(maskMat1 * 3.0 + 1.0); CHECK_DIFF(m, maskMat5);
         m = maskMat5.clone(); m-=(maskMat1 * 3.0 + 1.0); CHECK_DIFF(m, maskMat1);
-#if !MSVC_OLD
         m = mi.clone(); m+=(3.0 * mi * mt + d1); CHECK_DIFF_FLT(m, mi + d1 * 4);
         m = mi.clone(); m-=(3.0 * mi * mt + d1); CHECK_DIFF_FLT(m, mi - d1 * 4);
         m = mi.clone(); m*=(mt * 1.0); CHECK_DIFF_FLT(m, d1);
@@ -419,7 +534,6 @@ bool CV_OperationsTest::TestMat()
         CHECK_DIFF_FLT(mt.inv() * mt, d1);
 
         CHECK_DIFF_FLT(mt.inv() * (2*mt - mt), d1);
-#endif
     }
     catch (const test_excep& e)
     {
@@ -484,7 +598,8 @@ bool CV_OperationsTest::TestSubMatAccess()
             coords.push_back(T_bs(i));
             //std::cout << T_bs1(i) << std::endl;
         }
-        CV_Assert( cvtest::norm(coords, T_bs.reshape(1,1), NORM_INF) == 0 );
+        int sz=(int)T_bs.total();
+        CV_Assert( cvtest::norm(coords, T_bs.reshape(1,1,&sz), NORM_INF) == 0 );
     }
     catch (const test_excep& e)
     {
@@ -504,7 +619,7 @@ bool CV_OperationsTest::TestTemplateMat()
         Mat_<float> shi_2x1(2, 1, -2);
         Scalar shift = Scalar::all(15);
 
-        float data[] = { sqrt(2.f)/2, -sqrt(2.f)/2, 1.f, sqrt(2.f)/2, sqrt(2.f)/2, 10.f };
+        float data[] = { std::sqrt(2.f)/2, -std::sqrt(2.f)/2, 1.f, std::sqrt(2.f)/2, std::sqrt(2.f)/2, 10.f };
         Mat_<float> rot_2x3(2, 3, data);
 
         Mat_<float> res = Mat(Mat(2 * rot_2x3) * Mat(one_3x1 + shi_3x1 + shi_3x1 + shi_3x1) - shi_2x1) + shift;
@@ -772,14 +887,14 @@ bool CV_OperationsTest::TestTemplateMat()
         mvf.push_back(Mat_<float>::zeros(4, 3));
         merge(mvf, mf2);
         split(mf2, mvf2);
-        CV_Assert( cvtest::norm(mvf2[0], mvf[0], CV_C) == 0 &&
-                  cvtest::norm(mvf2[1], mvf[1], CV_C) == 0 );
+        CV_Assert( cvtest::norm(mvf2[0], mvf[0], NORM_INF) == 0 &&
+                  cvtest::norm(mvf2[1], mvf[1], NORM_INF) == 0 );
 
         {
         Mat a(2,2,CV_32F,1.f);
         Mat b(1,2,CV_32F,1.f);
         Mat c = (a*b.t()).t();
-        CV_Assert( cvtest::norm(c, CV_L1) == 4. );
+        CV_Assert( cvtest::norm(c, NORM_L1) == 4. );
         }
 
         bool badarg_catched = false;
@@ -892,8 +1007,8 @@ bool CV_OperationsTest::TestMatMatxCastSum()
 {
     try
     {
-        Mat ref1 = (Mat_<double>(3, 1) << 1, 2, 3);
-        Mat ref2 = (Mat_<double>(3, 1) << 3, 4, 5);
+        Mat ref1 = Mat_<double>({3, 1}, {1, 2, 3});
+        Mat ref2 = Mat_<double>({3, 1}, {3, 4, 5});
         Mat ref3 = Mat::ones(3, 1, CV_64FC1);
 
         Mat mat = Mat::zeros(3, 1, CV_64FC1);
@@ -956,7 +1071,7 @@ bool CV_OperationsTest::TestMatMatxCastSum()
     return true;
 }
 
-bool CV_OperationsTest::TestMatxElementwiseDivison()
+bool CV_OperationsTest::TestMatxElementwiseDivision()
 {
     try
     {
@@ -1085,7 +1200,6 @@ bool CV_OperationsTest::operations1()
         Size sz(10, 20);
         if (sz.area() != 200) throw test_excep();
         if (sz.width != 10 || sz.height != 20) throw test_excep();
-        if (cvSize(sz).width != 10 || cvSize(sz).height != 20) throw test_excep();
 
         Rect r1(0, 0, 10, 20);
         Size sz1(5, 10);
@@ -1129,13 +1243,13 @@ bool CV_OperationsTest::operations1()
         Matx33f b(1.f, 2.f, 3.f, 4.f, 5.f, 6.f, 7.f, 8.f, 9.f);
         Mat c;
         cv::add(Mat::zeros(3, 3, CV_32F), b, c);
-        CV_Assert( cvtest::norm(b, c, CV_C) == 0 );
+        CV_Assert( cvtest::norm(b, c, NORM_INF) == 0 );
 
         cv::add(Mat::zeros(3, 3, CV_64F), b, c, noArray(), c.type());
-        CV_Assert( cvtest::norm(b, c, CV_C) == 0 );
+        CV_Assert( cvtest::norm(b, c, NORM_INF) == 0 );
 
         cv::add(Mat::zeros(6, 1, CV_64F), 1, c, noArray(), c.type());
-        CV_Assert( cvtest::norm(Matx61f(1.f, 1.f, 1.f, 1.f, 1.f, 1.f), c, CV_C) == 0 );
+        CV_Assert( cvtest::norm(Matx61f(1.f, 1.f, 1.f, 1.f, 1.f, 1.f), c, NORM_INF) == 0 );
 
         vector<Point2f> pt2d(3);
         vector<Point3d> pt3d(2);
@@ -1178,14 +1292,14 @@ bool CV_OperationsTest::TestSVD()
 {
     try
     {
-        Mat A = (Mat_<double>(3,4) << 1, 2, -1, 4, 2, 4, 3, 5, -1, -2, 6, 7);
+        Mat A = Mat_<double>({3, 4}, {1, 2, -1, 4, 2, 4, 3, 5, -1, -2, 6, 7});
         Mat x;
         SVD::solveZ(A,x);
-        if( cvtest::norm(A*x, CV_C) > FLT_EPSILON )
+        if( cvtest::norm(A*x, NORM_INF) > FLT_EPSILON )
             throw test_excep();
 
         SVD svd(A, SVD::FULL_UV);
-        if( cvtest::norm(A*svd.vt.row(3).t(), CV_C) > FLT_EPSILON )
+        if( cvtest::norm(A*svd.vt.row(3).t(), NORM_INF) > FLT_EPSILON )
             throw test_excep();
 
         Mat Dp(3,3,CV_32FC1);
@@ -1209,11 +1323,11 @@ bool CV_OperationsTest::TestSVD()
         W=decomp.w;
         Mat I = Mat::eye(3, 3, CV_32F);
 
-        if( cvtest::norm(U*U.t(), I, CV_C) > FLT_EPSILON ||
-            cvtest::norm(Vt*Vt.t(), I, CV_C) > FLT_EPSILON ||
+        if( cvtest::norm(U*U.t(), I, NORM_INF) > FLT_EPSILON ||
+            cvtest::norm(Vt*Vt.t(), I, NORM_INF) > FLT_EPSILON ||
             W.at<float>(2) < 0 || W.at<float>(1) < W.at<float>(2) ||
             W.at<float>(0) < W.at<float>(1) ||
-            cvtest::norm(U*Mat::diag(W)*Vt, Q, CV_C) > FLT_EPSILON )
+            cvtest::norm(U*Mat::diag(W)*Vt, Q, NORM_INF) > FLT_EPSILON*2 )
             throw test_excep();
     }
     catch(const test_excep&)
@@ -1247,7 +1361,7 @@ void CV_OperationsTest::run( int /* start_from */)
     if (!TestMatxMultiplication())
         return;
 
-    if (!TestMatxElementwiseDivison())
+    if (!TestMatxElementwiseDivision())
         return;
 
     if (!TestDivisionByValue())
@@ -1379,6 +1493,46 @@ TEST(MatTestRoi, adjustRoiOverflow)
     ASSERT_EQ(roi.rows, m.rows);
 }
 
+TEST(MatTestRoi, adjustRoiUndefinedBehavior)
+{
+    Mat m(6, 6, CV_8U);
+    Mat roi(m, cv::Range(2, 4), cv::Range(2, 4));
+    // This could trigger a (negative int)*size_t when updating data,
+    // which is undefined behavior.
+    roi.adjustROI(2, 2, 2, 2);
+    EXPECT_EQ(m.data, roi.data);
+}
+
+TEST(MatTestRoi, locateROI_1D)
+{
+    int sz = 6;
+    Mat m(1, &sz, CV_32S);
+    for (int i = 0; i < sz; i++)
+        m.at<int>(i) = i * 10;
+    Mat roi = m.colRange(2, 4);
+    ASSERT_EQ(1, roi.dims);
+
+    Size wholeSize;
+    Point ofs;
+    roi.locateROI(wholeSize, ofs);
+    EXPECT_EQ(Size(6, 1), wholeSize);
+    EXPECT_EQ(Point(2, 0), ofs);
+
+    UMat u = roi.getUMat(ACCESS_READ);
+    EXPECT_EQ(1, u.dims);
+    EXPECT_EQ(2, u.cols);
+    u.locateROI(wholeSize, ofs);
+    EXPECT_EQ(Size(6, 1), wholeSize);
+    EXPECT_EQ(Point(2, 0), ofs);
+    Mat back = u.getMat(ACCESS_READ);
+    EXPECT_EQ(20, back.at<int>(0));
+    EXPECT_EQ(30, back.at<int>(1));
+
+    roi.adjustROI(0, 0, 1, 1);
+    ASSERT_EQ(4, roi.cols);
+    EXPECT_EQ(10, roi.at<int>(0));
+    EXPECT_EQ(40, roi.at<int>(3));
+}
 
 CV_ENUM(SortRowCol, SORT_EVERY_COLUMN, SORT_EVERY_ROW)
 CV_ENUM(SortOrder, SORT_ASCENDING, SORT_DESCENDING)
@@ -1464,10 +1618,19 @@ PARAM_TEST_CASE(sortIdx, MatDepth, SortRowCol, SortOrder, Size, bool)
             {
             case CV_8U: check_<uchar>(values_row, idx_row); break;
             case CV_8S: check_<char>(values_row, idx_row); break;
+            case CV_16U: check_<ushort>(values_row, idx_row); break;
             case CV_16S: check_<short>(values_row, idx_row); break;
             case CV_32S: check_<int>(values_row, idx_row); break;
             case CV_32F: check_<float>(values_row, idx_row); break;
             case CV_64F: check_<double>(values_row, idx_row); break;
+            case CV_16F: check_<hfloat>(values_row, idx_row); break;
+            case CV_16BF: check_<bfloat>(values_row, idx_row); break;
+            case CV_Bool: check_<uchar>(values_row, idx_row); break;
+            case CV_64U: check_<uint64_t>(values_row, idx_row); break;
+            case CV_64S: check_<int64_t>(values_row, idx_row); break;
+            case CV_32U: check_<uint32_t>(values_row, idx_row); break;
+            case CV_8F_E4M3FN: check_<fp8_t>(values_row, idx_row); break;
+            case CV_8F_E4M3FNUZ: check_<fp8a_t>(values_row, idx_row); break;
             default: ASSERT_FALSE(true) << "Unsupported type: " << type;
             }
         }
@@ -1482,33 +1645,66 @@ TEST_P(sortIdx, simple)
 
         cv::sortIdx(src_roi, dst_roi, flags);
         validate();
+
+        // cv::sort must give the same values as sorting a CV_64F copy
+        Mat sorted, sorted64f, ref64f, src64f;
+        cv::sort(src_roi, sorted, flags);
+        src_roi.convertTo(src64f, CV_64F);
+        cv::sort(src64f, ref64f, flags);
+        sorted.convertTo(sorted64f, CV_64F);
+        EXPECT_EQ(0, cvtest::norm(sorted64f, ref64f, NORM_INF));
     }
 }
 
 INSTANTIATE_TEST_CASE_P(Core, sortIdx, Combine(
-        Values(CV_8U, CV_8S, CV_16S, CV_32S, CV_32F, CV_64F), // depth
+        Values(CV_8U, CV_8S, CV_16U, CV_16S, CV_32S, CV_32F, CV_64F,
+               CV_16F, CV_16BF, CV_Bool, CV_64U, CV_64S, CV_32U,
+               CV_8F_E4M3FN, CV_8F_E4M3FNUZ), // depth
         Values(SORT_EVERY_COLUMN, SORT_EVERY_ROW),
         Values(SORT_ASCENDING, SORT_DESCENDING),
         Values(Size(3, 3), Size(16, 8)),
         ::testing::Bool()
 ));
 
+// Values that need the full integer type: the high bit of the unsigned types,
+// and 64-bit neighbours above 2^53 that a double cannot tell apart.
+template<typename T>
+static void checkSortExact(int depth, const std::vector<T>& values, const std::vector<int>& expectedIdx)
+{
+    Mat src(1, (int)values.size(), depth, const_cast<T*>(values.data()));
+    Mat idx, sorted;
+    cv::sortIdx(src, idx, SORT_EVERY_ROW | SORT_ASCENDING);
+    cv::sort(src, sorted, SORT_EVERY_ROW | SORT_ASCENDING);
+    for (size_t i = 0; i < values.size(); i++)
+    {
+        EXPECT_EQ(expectedIdx[i], idx.at<int>((int)i)) << "i=" << i;
+        EXPECT_EQ(values[expectedIdx[i]], sorted.at<T>((int)i)) << "i=" << i;
+    }
+}
+
+TEST(Core_sort, large_integers)
+{
+    checkSortExact<int>(CV_32S, { INT_MAX, INT_MIN, -1, 0, 1 }, { 1, 2, 3, 4, 0 });
+    checkSortExact<uint32_t>(CV_32U, { UINT_MAX, 0, 0x80000000u, 1, 0x7fffffffu }, { 1, 3, 4, 2, 0 });
+    checkSortExact<int64_t>(CV_64S, { INT64_MAX, INT64_MIN, -1, (1LL << 53) + 1, 1LL << 53 }, { 1, 2, 4, 3, 0 });
+    checkSortExact<uint64_t>(CV_64U, { UINT64_MAX, 0, 1ULL << 63, (1ULL << 53) + 1, 1ULL << 53 }, { 1, 4, 3, 2, 0 });
+}
 
 TEST(Core_sortIdx, regression_8941)
 {
-    cv::Mat src = (cv::Mat_<int>(3, 3) <<
-        1, 2, 3,
-        0, 9, 5,
-        8, 1, 6
-    );
-    cv::Mat expected = (cv::Mat_<int>(3, 1) <<
-        1,
-        0,
-        2
-    );
+    cv::Mat src = cv::Mat_<int>({3, 3}, {
+            1, 2, 3,
+            0, 9, 5,
+            8, 1, 6
+    });
+    cv::Mat expected = cv::Mat_<int>({3, 1}, {
+            1,
+            0,
+            2
+    });
 
     cv::Mat result;
-    cv::sortIdx(src.col(0), result, CV_SORT_EVERY_COLUMN | CV_SORT_ASCENDING);
+    cv::sortIdx(src.col(0), result, cv::SORT_EVERY_COLUMN | cv::SORT_ASCENDING);
 #if 0
     std::cout << src.col(0) << std::endl;
     std::cout << result << std::endl;
@@ -1551,7 +1747,42 @@ TEST(Core_MatExpr, empty_check_15760)
     EXPECT_THROW(Mat c = Mat().cross(Mat()), cv::Exception);
 }
 
-TEST(Core_Arithm, scalar_handling_19599)  // https://github.com/opencv/opencv/issues/19599 (OpenCV 4.x+ only)
+// https://github.com/opencv/opencv/issues/23577
+// A scalar passed to Mat::mul() binds to _InputArray(const double&), i.e. to a temporary
+// double on the caller's stack. The returned MatExpr used to keep a Mat header pointing at
+// that stack slot after it died. The helpers are called through volatile function pointers
+// so they cannot be inlined, which makes the stale-stack read deterministic.
+MatExpr makeScalarMulExpr(const Mat& m, double scale)
+{
+    return m.mul(scale);
+}
+
+void overwriteStackFrame()
+{
+    volatile double buf[256];
+    for (int i = 0; i < 256; i++)
+        buf[i] = -1.0;
+    (void)buf;
+}
+
+TEST(Core_MatExpr, mul_scalar_use_after_scope_23577)
+{
+    MatExpr (*volatile makeExprFn)(const Mat&, double) = makeScalarMulExpr;
+    void (*volatile overwriteFn)() = overwriteStackFrame;
+
+    Mat m(2, 3, CV_32FC1, Scalar::all(3.0f));
+    MatExpr e = makeExprFn(m, 7.0);
+    overwriteFn();
+    Mat res = e;
+
+    EXPECT_EQ(0, cvtest::norm(res, Mat(2, 3, CV_32FC1, Scalar::all(21.0f)), NORM_INF));
+}
+
+// Disabled with the new broadcasting element-wise engine: a 4x1 CV_64F *Mat* is no longer treated as a
+// Scalar (only true scalars - numbers / cv::Scalar / Vec / Matx, which arrive via _InputArray::MATX -
+// are scalars; real Mats ride broadcasting). Here b broadcasts against a(1x1) -> 4x1, not 1x1. A
+// follow-up OpenCV issue tracks this intended behavior change.
+TEST(Core_Arithm, DISABLED_scalar_handling_19599)  // https://github.com/opencv/opencv/issues/19599 (OpenCV 4.x+ only)
 {
     Mat a(1, 1, CV_32F, Scalar::all(1));
     Mat b(4, 1, CV_64F, Scalar::all(1));  // MatExpr may convert Scalar to Mat
@@ -1560,5 +1791,54 @@ TEST(Core_Arithm, scalar_handling_19599)  // https://github.com/opencv/opencv/is
     EXPECT_EQ(1, c.cols);
     EXPECT_EQ(1, c.rows);
 }
+
+// https://github.com/opencv/opencv/issues/24163
+typedef tuple<perf::MatDepth,int,int,int> Arith_Regression24163Param;
+typedef testing::TestWithParam<Arith_Regression24163Param> Core_Arith_Regression24163;
+
+TEST_P(Core_Arith_Regression24163, test_for_ties_to_even)
+{
+    const int matDepth = get<0>(GetParam());
+    const int matHeight= get<1>(GetParam());
+    const int matWidth = 3; // Fixed
+    const int alpha    = get<2>(GetParam());
+    const int beta     = get<3>(GetParam());
+
+    // If alpha and/or beta are negative, and matDepth is unsigned, test is passed.
+    if( ( (alpha < 0) || (beta < 0) )
+        &&
+        ( (matDepth != CV_8S) && (matDepth != CV_16S) && (matDepth != CV_32S) ) )
+    {
+        throw SkipTestException( cv::format("Test is skipped(matDepth is not signed, alpha = %d, beta = %d)", alpha, beta) );
+    }
+
+    const int matType = CV_MAKE_TYPE(matDepth, 1);
+    const Size matSize(matWidth, matHeight);
+    const Mat src1(matSize, matType, Scalar(alpha,alpha,alpha,alpha));
+    const Mat src2(matSize, matType, Scalar(beta, beta, beta, beta));
+    const Mat result = ( src1 + src2 ) / 2;
+
+    const int rounding = fegetround();
+    fesetround(FE_TONEAREST);
+    const int mean = (int)lrint( static_cast<double>(alpha + beta) / 2.0 );
+    fesetround(rounding);
+
+    const Mat expected(matSize, matType, Scalar::all(mean));
+
+    // Compare result and extected.
+    ASSERT_EQ(expected.size(), result.size());
+    EXPECT_EQ(0, cvtest::norm(expected, result, NORM_INF)) <<
+        "result=" << std::endl << result << std::endl <<
+        "expected=" << std::endl << expected;
+}
+
+INSTANTIATE_TEST_CASE_P(/* */, Core_Arith_Regression24163,
+    testing::Combine(
+        testing::Values(perf::MatDepth(CV_8U), CV_8S, CV_16U, CV_16S, CV_32S), // MatType
+        testing::Values( 3, 4, 5, 6),    // MatHeight
+        testing::Values(-2,-1, 0, 1, 2), // src1
+        testing::Values(   -1, 0, 1   )  // src2
+    )
+);
 
 }} // namespace

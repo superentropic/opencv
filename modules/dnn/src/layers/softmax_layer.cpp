@@ -41,18 +41,18 @@
 //M*/
 
 #include "../precomp.hpp"
+#include "../adjacency_graph.hpp"
 #include "layers_common.hpp"
 #include "../op_cuda.hpp"
-#include "../op_halide.hpp"
 #include "../op_inf_engine.hpp"
 #include "../ie_ngraph.hpp"
-#include "../op_vkcom.hpp"
 #include "../op_webnn.hpp"
 #include "../op_cann.hpp"
 
 #include <algorithm>
 #include <stdlib.h>
 #include <opencv2/core/utils/logger.hpp>
+#include "cpu_kernels/softmax.hpp"
 using std::max;
 
 #ifdef HAVE_OPENCL
@@ -62,6 +62,7 @@ using namespace cv::dnn::ocl4dnn;
 
 #ifdef HAVE_CUDA
 #include "../cuda4dnn/primitives/softmax.hpp"
+#include "../cuda4dnn/primitives/softmax_kernel.hpp"
 using namespace cv::dnn::cuda4dnn;
 #endif
 
@@ -74,10 +75,24 @@ class SoftMaxLayerImpl CV_FINAL : public SoftmaxLayer
 {
 public:
 
+    // The factor must reach the kernel; logSoftMax has no scaled one, so it declines.
+    static bool foldScaleOp(Layer* self, int slot, float scale)
+    {
+        SoftMaxLayerImpl* l = static_cast<SoftMaxLayerImpl*>(self);
+        if (slot != 0 || l->logSoftMax)
+            return false;
+        l->scale *= scale;
+        return true;
+    }
+
     SoftMaxLayerImpl(const LayerParams& params)
     {
-        axisRaw = params.get<int>("axis", 1);
+        axisRaw = params.get<int>("axis", -1);
         logSoftMax = params.get<bool>("log_softmax", false);
+        registerFusionOpsOnce<SoftMaxLayerImpl>({ nullptr, nullptr, false, nullptr, nullptr,
+                                                  &SoftMaxLayerImpl::foldScaleOp });
+        scale = params.get<float>("scale", 1.f);
+        coerced2d = params.get<bool>("coerced_2d", false);
         setParamsFrom(params);
     }
 
@@ -92,8 +107,10 @@ public:
     {
         bool inplace = Layer::getMemoryShapes(inputs, requiredOutputs, outputs, internals);
         MatShape shape = inputs[0];
-        int cAxis = normalize_axis(axisRaw, shape.size());
-        shape[cAxis] = 1;
+        if (shape.dims > 0) {
+            int cAxis = normalize_axis(axisRaw, shape.dims);
+            shape[cAxis] = 1;
+        }
         internals.assign(1, shape);
         return inplace;
     }
@@ -116,8 +133,6 @@ public:
 #endif
         return backendId == DNN_BACKEND_OPENCV ||
                backendId == DNN_BACKEND_CUDA ||
-               (backendId == DNN_BACKEND_HALIDE && haveHalide() && axisRaw == 1) ||
-               (backendId == DNN_BACKEND_VKCOM && haveVulkan()) ||
                backendId == DNN_BACKEND_CANN;
     }
 
@@ -133,7 +148,7 @@ public:
         std::vector<UMat> outputs;
         std::vector<UMat> internals;
 
-        bool use_half = (inputs_.depth() == CV_16S);
+        bool use_half = (inputs_.depth() == CV_16F);
         inputs_.getUMatVector(inputs);
         outputs_.getUMatVector(outputs);
         internals_.getUMatVector(internals);
@@ -141,6 +156,11 @@ public:
         UMat& src = inputs[0];
         UMat& dstMat = outputs[0];
         int axis = normalize_axis(axisRaw, src.dims);
+
+        // The kernels below reduce over a single axis; the pre-opset-13 semantics reduce
+        // over the flattened dims [axis, rank) and are handled by the CPU path.
+        if (coerced2d && axis != src.dims - 1)
+            return false;
 
         if (softmaxOp.empty())
         {
@@ -169,13 +189,14 @@ public:
         if (!kmax.create("kernel_channel_max", ocl::dnn::softmax_oclsrc, buildOpts))
             return false;
 
+        // With LOG_SOFTMAX, subtract keeps x - max and sum adds up exp(x - max).
+        if (logSoftMax) buildOpts += " -DLOG_SOFTMAX ";
         if (!ksub.create("kernel_channel_subtract", ocl::dnn::softmax_oclsrc, buildOpts))
             return false;
 
         if (!ksum.create("kernel_channel_sum", ocl::dnn::softmax_oclsrc, buildOpts))
             return false;
 
-        if (logSoftMax) buildOpts += " -DLOG_SOFTMAX ";
         if (!kdiv.create("kernel_channel_div", ocl::dnn::softmax_oclsrc, buildOpts))
             return false;
 
@@ -218,7 +239,7 @@ public:
         CV_OCL_RUN(IS_DNN_OPENCL_TARGET(preferableTarget),
                    forward_ocl(inputs_arr, outputs_arr, internals_arr))
 
-        if (inputs_arr.depth() == CV_16S)
+        if (inputs_arr.depth() == CV_16F)
         {
             forward_fallback(inputs_arr, outputs_arr, internals_arr);
             return;
@@ -227,151 +248,82 @@ public:
         std::vector<Mat> inputs, outputs, internals;
         inputs_arr.getMatVector(inputs);
         outputs_arr.getMatVector(outputs);
-        internals_arr.getMatVector(internals);
 
         const Mat &src = inputs[0];
         Mat &dst = outputs[0];
-
         int axis = normalize_axis(axisRaw, src.dims);
-        size_t outerSize = src.total(0, axis), channels = src.size[axis],
-                innerSize = src.total(axis + 1);
 
-        CV_Assert(src.type() == CV_32F);
-        CV_Assert(src.isContinuous() && dst.isContinuous());
-
-        const float *srcPtr = src.ptr<float>();
-        float *dstPtr = dst.ptr<float>();
-        float *bufPtr = internals[0].ptr<float>();
-
-        size_t outerStep = src.total(axis);
-        size_t cnStep = src.total(axis + 1);
-
-        //compute max along axis
-        for (size_t outerDim = 0; outerDim < outerSize; outerDim++)
+        // Softmax/LogSoftmax before opset 13 coerce the input to the 2D tensor
+        // [a_0 * ... * a_{axis-1}, a_axis * ... * a_{n-1}] and normalise over its second
+        // dimension, so the reduced range is the whole flattened tail and not just the
+        // one axis.  The tail is contiguous, so a 2D view of the blob expresses that.
+        if (coerced2d && axis != src.dims - 1)
         {
-            size_t srcOffset = outerDim * outerStep;
-            size_t bufOffset = outerDim * cnStep;
+            MatShape s = shape(src);
+            std::vector<int> twoDims{static_cast<int>(total(s, 0, axis)),
+                                     static_cast<int>(total(s, axis))};
+            Mat src2d = src.reshape(1, twoDims);
+            Mat dst2d = dst.reshape(1, twoDims);
 
-            memcpy(bufPtr + bufOffset, srcPtr + srcOffset, innerSize * sizeof(float));
-
-            for (size_t cnDim = 1; cnDim < channels; cnDim++)
-            {
-                for (size_t i = 0; i < innerSize; i++)
-                    bufPtr[bufOffset + i] = std::max(bufPtr[bufOffset + i], srcPtr[srcOffset + cnDim * cnStep + i]);
+            if (logSoftMax) {
+                CV_Assert(scale == 1.f);
+                logSoftmax(dst2d, src2d, 1);
+            } else if (scale != 1.f) {
+                softmax(dst2d, src2d, 1, scale);
+            } else {
+                softmax(dst2d, src2d, 1);
             }
+            return;
         }
 
-        //subtract max
-        for (size_t outerDim = 0; outerDim < outerSize; outerDim++)
-        {
-            size_t srcOffset = outerDim * outerStep;
-            size_t bufOffset = outerDim * cnStep;
-
-            for (size_t cnDim = 0; cnDim < channels; cnDim++)
-            {
-                const int offset = srcOffset + cnDim * cnStep;
-                for (size_t i = 0; i < innerSize; i++)
-                    dstPtr[offset + i] = srcPtr[offset + i] - bufPtr[bufOffset + i];
-            }
-        }
-
-        cv::exp(dst, dst);
-
-        for (size_t outerDim = 0; outerDim < outerSize; outerDim++)
-        {
-            size_t srcOffset = outerDim * outerStep;
-            size_t bufOffset = outerDim * cnStep;
-
-            //sum exp along axis
-            for (size_t i = 0; i < innerSize; i++)
-                bufPtr[bufOffset + i] = 0.f;
-
-            for (size_t cnDim = 0; cnDim < channels; cnDim++)
-            {
-                const int offset = srcOffset + cnDim * cnStep;
-                for (size_t i = 0; i < innerSize; i++)
-                    bufPtr[bufOffset + i] += dstPtr[offset + i];
-            }
-
-            //divide by computed sum
-            for (size_t cnDim = 0; cnDim < channels; cnDim++)
-            {
-                const int offset = srcOffset + cnDim * cnStep;
-                for (size_t i = 0; i < innerSize; i++)
-                    dstPtr[offset + i] /= bufPtr[bufOffset + i];
-            }
-            if (logSoftMax)
-            {
-                for (size_t cnDim = 0; cnDim < channels; cnDim++)
-                {
-                    const int offset = srcOffset + cnDim * cnStep;
-                    for (size_t i = 0; i < innerSize; i++)
-                        dstPtr[offset + i] = log(dstPtr[offset + i]);
-                }
-            }
+        if (logSoftMax) {
+            CV_Assert(scale == 1.f);
+            logSoftmax(dst, src, axis);
+        } else if (scale != 1.f) {
+            softmax(dst, src, axis, scale);
+        } else {
+            softmax(dst, src, axis);
         }
     }
 
 #ifdef HAVE_CUDA
     Ptr<BackendNode> initCUDA(
         void *context_,
-        const std::vector<Ptr<BackendWrapper>>& inputs,
-        const std::vector<Ptr<BackendWrapper>>& outputs
+        InputArrayOfArrays inputs_,
+        InputArrayOfArrays
     ) override
     {
         auto context = reinterpret_cast<csl::CSLContext*>(context_);
 
-        auto input_wrapper = inputs[0].dynamicCast<CUDABackendWrapper>();
-        auto channel_axis = normalize_axis(axisRaw, input_wrapper->getRank());
+        std::vector<UMat> inputs;
+        inputs_.getUMatVector(inputs);
+        CV_Assert(!inputs.empty());
+
+        const int rank = cv::dnn::shape(inputs[0]).dims;
+        auto channel_axis = normalize_axis(axisRaw, rank);
+        // pre-opset-13 reduces the flattened tail [axis, rank), which is one axis only when axis is last
+        const bool flattenTail = coerced2d && channel_axis != rank - 1;
+#if defined(HAVE_CUDNNJIT) && !defined(HAVE_CUDNN)
+        // a JIT-only build does not link cudnnSoftmaxForward, so use the hand-written kernel
+        return make_cuda_node<cuda4dnn::SoftmaxKernelOp>(preferableTarget, std::move(context->stream), channel_axis, logSoftMax, scale, flattenTail);
+#else
+        // the cuDNN SoftmaxOp has no scale and reduces one axis; the hand-written kernel does both
+        if (scale != 1.f || flattenTail)
+            return make_cuda_node<cuda4dnn::SoftmaxKernelOp>(preferableTarget, std::move(context->stream), channel_axis, logSoftMax, scale, flattenTail);
         return make_cuda_node<cuda4dnn::SoftmaxOp>(preferableTarget, std::move(context->cudnn_handle), channel_axis, logSoftMax);
+#endif
     }
 #endif
 
-    virtual Ptr<BackendNode> initVkCom(const std::vector<Ptr<BackendWrapper> > &inputs) CV_OVERRIDE
-    {
-#ifdef HAVE_VULKAN
-        vkcom::Tensor in = VkComTensor(inputs[0]);
-        int cAxis = normalize_axis(axisRaw, in.dimNum());
-        std::shared_ptr<vkcom::OpBase> op(new vkcom::OpSoftmax(cAxis, logSoftMax));
-        return Ptr<BackendNode>(new VkComBackendNode(inputs, op));
-#endif  // HAVE_VULKAN
-        return Ptr<BackendNode>();
-    }
-
-
-    virtual Ptr<BackendNode> initHalide(const std::vector<Ptr<BackendWrapper> > &inputs) CV_OVERRIDE
-    {
-#ifdef HAVE_HALIDE
-        Halide::Buffer<float> inputBuffer = halideBuffer(inputs[0]);
-        int inW, inH, inC, inN;
-        getCanonicalSize(inputBuffer, &inW, &inH, &inC, &inN);
-
-        if (inW != 1 || inH != 1)
-            CV_Error(cv::Error::StsNotImplemented,
-                     "Halide backend for SoftMax with spatial size "
-                     "more than 1x1 is not implemented");
-
-        Halide::Var x("x"), y("y"), c("c"), n("n");
-        Halide::Func top = (name.empty() ? Halide::Func() : Halide::Func(name));
-
-        Halide::Func expInput("expInput");
-        Halide::RDom r(0, inW, 0, inH, 0, inC);
-        expInput(x, y, c, n) = exp(inputBuffer(x, y, c, n));
-        Halide::Expr globalSum = sum(expInput(r.x, r.y, r.z, n));
-        top(x, y, c, n) = expInput(x, y, c, n) / globalSum;
-        return Ptr<BackendNode>(new HalideBackendNode(top));
-#endif  // HAVE_HALIDE
-        return Ptr<BackendNode>();
-    }
-
 #ifdef HAVE_CANN
-    virtual Ptr<BackendNode> initCann(const std::vector<Ptr<BackendWrapper> > &inputsWrapper, const int index, const std::vector<Ptr<BackendNode> >& nodes) CV_OVERRIDE
+    virtual Ptr<BackendNode> initCann(const std::vector<Ptr<BackendWrapper> > &inputs,
+                                      const std::vector<Ptr<BackendWrapper> > &outputs,
+                                      const std::vector<Ptr<BackendNode> >& nodes) CV_OVERRIDE
     {
-        auto x = inputsWrapper[0].dynamicCast<CannBackendWrapper>();
+        auto x = inputs[0].dynamicCast<CannBackendWrapper>();
 
         // create operator
-        std::string op_name = cv::format("softmax_%d", index);
-        auto op = std::make_shared<ge::op::SoftmaxV2>(op_name);
+        auto op = std::make_shared<ge::op::SoftmaxV2>(name);
 
         // set attributes
         op->set_attr_axes(ge::Operator::OpListInt(
@@ -381,7 +333,7 @@ public:
         // set inputs
         // set inputs : x
         auto op_x = nodes[0].dynamicCast<CannBackendNode>()->getOp();
-        op->set_input_x_by_name(*op_x, "y");
+        op->set_input_x_by_name(*op_x, x->name.c_str());
         auto x_desc = x->getTensorDesc();
         op->update_input_desc_x(*x_desc);
 
@@ -398,32 +350,14 @@ public:
                                         const std::vector<Ptr<BackendNode> >& nodes) CV_OVERRIDE
     {
         auto& ieInpNode = nodes[0].dynamicCast<InfEngineNgraphNode>()->node;
-        int axis = normalize_axis(axisRaw, ieInpNode->get_shape().size());
-        auto softmax = std::make_shared<ngraph::op::v1::Softmax>(ieInpNode, axis);
-        if (logSoftMax)
-            return Ptr<BackendNode>(new InfEngineNgraphNode(std::make_shared<ngraph::op::v0::Log>(softmax)));
-
-        return Ptr<BackendNode>(new InfEngineNgraphNode(softmax));
+        int axis = normalize_axis(axisRaw, ieInpNode.get_shape().size());
+        if (logSoftMax) {
+            return new InfEngineNgraphNode(std::make_shared<ov::op::v5::LogSoftmax>(ieInpNode, axis));
+        } else {
+            return new InfEngineNgraphNode(std::make_shared<ov::op::v1::Softmax>(ieInpNode, axis));
+        }
     }
 #endif  // HAVE_DNN_NGRAPH
-
-    virtual bool tryQuantize(const std::vector<std::vector<float> > &scales,
-                             const std::vector<std::vector<int> > &zeropoints, LayerParams& params) CV_OVERRIDE
-    {
-        float inpScale = scales[0][0];
-        Mat lookUpTable(1, 256, CV_32F);
-        float* table = lookUpTable.ptr<float>();
-        for (int i = -128; i < 128; i++)
-        {
-            float x = inpScale*(i - 127); // ensures exp(x) is always between (0, 1)
-            table[i+128] = std::exp(x);
-        }
-        params.blobs.clear();
-        params.blobs.push_back(lookUpTable);
-        params.set("input_scale", inpScale);
-        params.set("input_zeropoint", zeropoints[0][0]);
-        return true;
-    }
 
 #ifdef HAVE_WEBNN
     virtual Ptr<BackendNode> initWebnn(const std::vector<Ptr<BackendWrapper> >& inputs, const std::vector<Ptr<BackendNode> >& nodes) CV_OVERRIDE
@@ -452,6 +386,7 @@ public:
     }
 
     int axisRaw;
+    bool coerced2d;  // ONNX Softmax/LogSoftmax before opset 13 reduce the flattened tail
 };
 
 Ptr<SoftmaxLayer> SoftmaxLayer::create(const LayerParams& params)

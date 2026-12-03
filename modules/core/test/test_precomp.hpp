@@ -4,9 +4,14 @@
 #ifndef __OPENCV_TEST_PRECOMP_HPP__
 #define __OPENCV_TEST_PRECOMP_HPP__
 
+#include <array>
+#include <limits>
+#include <climits>
+
 #include "opencv2/ts.hpp"
 #include "opencv2/ts/ocl_test.hpp"
 #include "opencv2/core/private.hpp"
 #include "opencv2/core/hal/hal.hpp"
+#include "opencv2/core/softfloat.hpp"
 
 #endif

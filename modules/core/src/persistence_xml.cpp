@@ -145,6 +145,12 @@ public:
         writeScalar( key, ptr);
     }
 
+    void write(const char* key, int64_t value)
+    {
+        char buf[128], *ptr = fs::itoa( value, buf, 10, true );
+        writeScalar( key, ptr);
+    }
+
     void write( const char* key, double value )
     {
         char buf[128];
@@ -208,7 +214,7 @@ public:
                     }
                     else
                     {
-                        sprintf( data, "#x%02x", (uchar)c );
+                        snprintf( data, sizeof(buf) - (data - buf), "#x%02x", (uchar)c );
                         data += 4;
                     }
                     *data++ = ';';
@@ -308,8 +314,8 @@ public:
 
         if( !multiline )
         {
-            ptr = fs->resizeWriteBuffer( ptr, len + 9 );
-            sprintf( ptr, "<!-- %s -->", comment );
+            ptr = fs->resizeWriteBuffer( ptr, len + 5+4+1 );
+            snprintf( ptr, len + 5+4+1, "<!-- %s -->", comment );
             len = (int)strlen(ptr);
         }
         else
@@ -344,7 +350,7 @@ public:
                 fs->setBufferPtr(ptr);
                 ptr = fs->flush();
             }
-            sprintf( ptr, "-->" );
+            strcpy( ptr, "-->" );
             fs->setBufferPtr(ptr + 3);
             fs->flush();
         }
@@ -452,10 +458,13 @@ public:
         return true;
     }
 
-    char* parseValue( char* ptr, FileNode& node )
+    char* parseValue( char* ptr, FileNode& node, int depth = 0 )
     {
         if (!ptr)
             CV_PARSE_ERROR_CPP("Invalid input");
+
+        if( depth > CV_PERSISTENCE_MAX_DEPTH )
+            CV_PARSE_ERROR_CPP("Too many nested collections");
 
         FileNode new_elem;
         bool have_space = true;
@@ -515,7 +524,7 @@ public:
 
                 new_elem = fs->addNode(node, key, elem_type, 0);
                 if (!binary_string)
-                    ptr = parseValue(ptr, new_elem);
+                    ptr = parseValue(ptr, new_elem, depth + 1);
                 else
                 {
                     ptr = fs->parseBase64( ptr, 0, new_elem);
@@ -549,14 +558,14 @@ public:
                     endptr = ptr + (c == '-' || c == '+');
                     while( cv_isdigit(*endptr) )
                         endptr++;
-                    if( *endptr == '.' || *endptr == 'e' )
+                    if( *endptr == '.' || *endptr == 'e' || *endptr == 'E' )
                     {
                         double fval = fs->strtod( ptr, &endptr );
                         elem->setValue(FileNode::REAL, &fval);
                     }
                     else
                     {
-                        int ival = (int)strtol( ptr, &endptr, 0 );
+                        int64_t ival = fs::strToInt64( ptr, &endptr );
                         elem->setValue(FileNode::INT, &ival);
                     }
 
@@ -737,6 +746,8 @@ public:
                 if( c != '\"' && c != '\'' )
                 {
                     ptr = skipSpaces( ptr, CV_XML_INSIDE_TAG );
+                    if(!ptr)
+                        CV_PARSE_ERROR_CPP("Invalid attribute value");
                     if( *ptr != '\"' && *ptr != '\'' )
                         CV_PARSE_ERROR_CPP( "Attribute value should be put into single or double quotes" );
                 }

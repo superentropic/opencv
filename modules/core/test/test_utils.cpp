@@ -36,6 +36,14 @@ TEST(CommandLineParser, testFailure)
     EXPECT_FALSE(parser.check());
 }
 
+TEST(CommandLineParser, testMalformedKeyDescription)
+{
+    const char* argv[] = {"<bin>"};
+    const int argc = 1;
+    EXPECT_THROW(cv::CommandLineParser(argc, argv, "{ a }"), cv::Exception);
+    EXPECT_THROW(cv::CommandLineParser(argc, argv, "{ a | 1 }"), cv::Exception);
+}
+
 TEST(CommandLineParser, testHas_noValues)
 {
     const char* argv[] = {"<bin>", "-h", "--info"};
@@ -163,6 +171,28 @@ TEST(CommandLineParser, testBoolOption_FalseValues)
     EXPECT_FALSE(parser.get<bool>("t"));
     EXPECT_FALSE(parser.get<bool>("unused"));
     EXPECT_FALSE(parser.get<bool>("n"));
+}
+
+TEST(CommandLineParser, testBoolOption_InvalidValue)
+{
+    const char* argv[] = {"<bin>", "--info=invalid"};
+    const int argc = 2;
+    cv::CommandLineParser parser(argc, argv, keys);
+
+    parser.get<bool>("info");
+
+    EXPECT_FALSE(parser.check());
+}
+
+TEST(CommandLineParser, testBoolOption_InvalidNumericValue)
+{
+    const char* argv[] = {"<bin>", "--info=2"};
+    const int argc = 2;
+    cv::CommandLineParser parser(argc, argv, keys);
+
+    parser.get<bool>("info");
+
+    EXPECT_FALSE(parser.check());
 }
 
 
@@ -345,7 +375,7 @@ TEST(Samples, findFile)
 {
     cv::utils::logging::LogLevel prev = cv::utils::logging::setLogLevel(cv::utils::logging::LOG_LEVEL_VERBOSE);
     cv::String path;
-    ASSERT_NO_THROW(path = samples::findFile("lena.jpg", false));
+    ASSERT_NO_THROW(path = samples::findFile("HappyFish.jpg", false));
     EXPECT_NE(std::string(), path.c_str());
     cv::utils::logging::setLogLevel(prev);
 }

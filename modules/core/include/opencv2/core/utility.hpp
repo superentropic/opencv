@@ -102,11 +102,18 @@ template<typename _Tp, size_t fixed_size = 1024/sizeof(_Tp)+8> class AutoBuffer
 {
 public:
     typedef _Tp value_type;
+    typedef  std::size_t size_type;
+    typedef  std::ptrdiff_t difference_type;
+    typedef const _Tp* const_iterator;
+    typedef _Tp* iterator;
+    typedef const _Tp& const_reference;
+    typedef _Tp& reference;
 
     //! the default constructor
     AutoBuffer();
     //! constructor taking the real buffer size
     explicit AutoBuffer(size_t _size);
+    AutoBuffer(size_t _size, const _Tp& value);
 
     //! the copy constructor
     AutoBuffer(const AutoBuffer<_Tp, fixed_size>& buf);
@@ -120,10 +127,18 @@ public:
     void allocate(size_t _size);
     //! deallocates the buffer if it was dynamically allocated
     void deallocate();
-    //! resizes the buffer and preserves the content
+    //! resizes the buffer and preserves the content. A grown tail is left as `new _Tp[]` leaves it:
+    //! default-constructed for class types, UNINITIALIZED (raw) for trivial types. Use the two-arg
+    //! overload if you need every new slot set to a value.
     void resize(size_t _size);
+    //! resizes the buffer, preserving the content and setting every newly exposed slot to `value`
+    void resize(size_t _size, const _Tp& value);
+    //! grows the capacity to at least _cap (preserving the content); never shrinks
+    void reserve(size_t _cap);
     //! returns the current buffer size
     size_t size() const;
+    //! returns the current capacity (allocated element count; always >= size())
+    size_t capacity() const;
     //! returns pointer to the real buffer, stack-allocated or heap-allocated
     inline _Tp* data() { return ptr; }
     //! returns read-only pointer to the real buffer, stack-allocated or heap-allocated
@@ -140,14 +155,39 @@ public:
     //! returns a reference to the element at specified location. No bounds checking is performed in Release builds.
     inline const _Tp& operator[] (size_t i) const { CV_DbgCheckLT(i, sz, "out of range"); return ptr[i]; }
 #endif
-
+public:
+    inline iterator begin() { return data(); }
+    inline const_iterator begin() const { return data(); }
+    inline const_iterator cbegin() const { return begin(); }
+    inline iterator end() { return data()+size(); }
+    inline const_iterator end() const { return data()+size(); }
+    inline const_iterator cend() const { return end(); }
+public:
+    inline bool empty() const { return !size(); }
+    inline void clear() {resize(0);}
+    inline const_reference front() const { return (*this)[0] ;}
+    inline reference front() { return (*this)[0] ;}
+    inline const_reference back() const { CV_DbgCheckGT(sz, (size_t)0, "out of range"); return (*this)[size()-1] ;}
+    inline reference back() { CV_DbgCheckGT(sz, (size_t)0, "out of range"); return (*this)[size()-1] ;}
+public:
+    inline void push_back( const _Tp& value )
+    { if (sz >= cap) reserve(cap + cap/2 > sz ? cap + cap/2 : sz + 1); ptr[sz++] = value; }
+    inline void push_back( _Tp&& value )
+    { if (sz >= cap) reserve(cap + cap/2 > sz ? cap + cap/2 : sz + 1); ptr[sz++] = std::move(value); }
+    inline void emplace_back( _Tp&& value ) {push_back(value);}
+    inline void pop_back() {CV_DbgCheckGT(sz, (size_t)0, "out of range"); if (sz > 0) --sz;}
 protected:
     //! pointer to the real buffer, can point to buf if the buffer is small enough
     _Tp* ptr;
     //! size of the real buffer
     size_t sz;
-    //! pre-allocated buffer. At least 1 element to confirm C++ standard requirements
-    _Tp buf[(fixed_size > 0) ? fixed_size : 1];
+    //! capacity - allocated element count (>= sz). Starts at fixed_size (the local buf), grows on demand.
+    size_t cap;
+    //! pre-allocated buffer. At least 1 element to confirm C++ standard requirements.
+    //! Aligned to at least 8 bytes whatever _Tp is, so that a byte buffer (AutoBuffer<uchar>)
+    //! can hold doubles/int64 even when the local storage is used; the heap path (new _Tp[])
+    //! is at least that aligned on every supported platform.
+    alignas(alignof(_Tp) > 8 ? alignof(_Tp) : 8) _Tp buf[(fixed_size > 0) ? fixed_size : 1];
 };
 
 /**  @brief Sets/resets the break-on-error mode.
@@ -176,14 +216,45 @@ extern "C" typedef int (*ErrorCallback)( int status, const char* func_name,
 */
 CV_EXPORTS ErrorCallback redirectError( ErrorCallback errCallback, void* userdata=0, void** prevUserdata=0);
 
+/** @brief Generates a unique temporary file name.
+
+This function generates a full, unique file path for a temporary file,
+which can be used to create temporary files for various purposes.
+
+@param suffix (optional) The desired file extension or suffix for the temporary file (e.g., ".png", ".txt").
+If no suffix is provided (suffix = 0), the file will not have a specific extension.
+
+@return cv::String A full unique path for the temporary file.
+
+@note
+- The function does not create the file, it only generates the name.
+- The file name is unique for the system session.
+- Works cross-platform (Windows, Linux, macOS).
+ */
 CV_EXPORTS String tempfile( const char* suffix = 0);
+
+/** @brief Searches for files matching the specified pattern in a directory.
+
+This function searches for files that match a given pattern (e.g., `*.jpg`)
+in the specified directory. The search can be limited to the directory itself
+or be recursive, including subdirectories.
+
+@param pattern The file search pattern, which can include wildcards like `*`
+(for matching multiple characters) or `?` (for matching a single character).
+
+@param result  Output vector where the file paths matching the search
+pattern will be stored.
+@param recursive (optional) Boolean flag indicating whether to search
+subdirectories recursively. If true, the search will include all subdirectories.
+The default value is `false`.
+ */
 CV_EXPORTS void glob(String pattern, std::vector<String>& result, bool recursive = false);
 
-/** @brief OpenCV will try to set the number of threads for the next parallel region.
+/** @brief OpenCV will try to set the number of threads for subsequent parallel regions.
 
-If threads == 0, OpenCV will disable threading optimizations and run all it's functions
-sequentially. Passing threads \< 0 will reset threads number to system default. This function must
-be called outside of parallel region.
+If threads == 1, OpenCV will disable threading optimizations and run all it's functions
+sequentially. Passing threads \< 0 will reset threads number to system default.
+The function is not thread-safe. It must not be called in parallel region or concurrent threads.
 
 OpenCV will try to run its functions with specified threads number, but some behaviour differs from
 framework:
@@ -309,11 +380,12 @@ public:
     //! stops counting ticks.
     CV_WRAP void stop()
     {
-        int64 time = cv::getTickCount();
+        const int64 time = cv::getTickCount();
         if (startTime == 0)
             return;
         ++counter;
-        sumTime += (time - startTime);
+        lastTime = time - startTime;
+        sumTime += lastTime;
         startTime = 0;
     }
 
@@ -336,9 +408,33 @@ public:
     }
 
     //! returns passed time in seconds.
-    CV_WRAP double getTimeSec()   const
+    CV_WRAP double getTimeSec() const
     {
         return (double)getTimeTicks() / getTickFrequency();
+    }
+
+    //! returns counted ticks of the last iteration.
+    CV_WRAP int64 getLastTimeTicks() const
+    {
+        return lastTime;
+    }
+
+    //! returns passed time of the last iteration in microseconds.
+    CV_WRAP double getLastTimeMicro() const
+    {
+        return getLastTimeMilli()*1e3;
+    }
+
+    //! returns passed time of the last iteration in milliseconds.
+    CV_WRAP double getLastTimeMilli() const
+    {
+        return getLastTimeSec()*1e3;
+    }
+
+    //! returns passed time of the last iteration in seconds.
+    CV_WRAP double getLastTimeSec() const
+    {
+        return (double)getLastTimeTicks() / getTickFrequency();
     }
 
     //! returns internal counter value.
@@ -373,15 +469,17 @@ public:
     //! resets internal values.
     CV_WRAP void reset()
     {
-        startTime = 0;
-        sumTime = 0;
         counter = 0;
+        sumTime = 0;
+        startTime = 0;
+        lastTime = 0;
     }
 
 private:
     int64 counter;
     int64 sumTime;
     int64 startTime;
+    int64 lastTime;
 };
 
 /** @brief output operator
@@ -394,7 +492,7 @@ std::cout << tm;
 @endcode
 */
 
-static inline
+inline
 std::ostream& operator << (std::ostream& out, const TickMeter& tm)
 {
     return out << tm.getTimeSec() << "sec";
@@ -454,7 +552,7 @@ The function returns the aligned pointer of the same type as the input pointer:
 @param ptr Aligned pointer.
 @param n Alignment size that must be a power of two.
  */
-template<typename _Tp> static inline _Tp* alignPtr(_Tp* ptr, int n=(int)sizeof(_Tp))
+template<typename _Tp> inline _Tp* alignPtr(_Tp* ptr, int n=(int)sizeof(_Tp))
 {
     CV_DbgAssert((n & (n - 1)) == 0); // n is a power of 2
     return (_Tp*)(((size_t)ptr + n-1) & -n);
@@ -467,7 +565,7 @@ The function returns the minimum number that is greater than or equal to sz and 
 @param sz Buffer size to align.
 @param n Alignment size that must be a power of two.
  */
-static inline size_t alignSize(size_t sz, int n)
+inline size_t alignSize(size_t sz, int n)
 {
     CV_DbgAssert((n & (n - 1)) == 0); // n is a power of 2
     return (sz + n-1) & -n;
@@ -479,13 +577,13 @@ Use this function instead of `ceil((float)a / b)` expressions.
 
 @sa alignSize
 */
-static inline int divUp(int a, unsigned int b)
+inline int divUp(int a, unsigned int b)
 {
     CV_DbgAssert(a >= 0);
     return (a + b - 1) / b;
 }
 /** @overload */
-static inline size_t divUp(size_t a, unsigned int b)
+inline size_t divUp(size_t a, unsigned int b)
 {
     return (a + b - 1) / b;
 }
@@ -496,13 +594,13 @@ Use this function instead of `ceil((float)a / b) * b` expressions.
 
 @sa divUp
 */
-static inline int roundUp(int a, unsigned int b)
+inline int roundUp(int a, unsigned int b)
 {
     CV_DbgAssert(a >= 0);
     return a + b - 1 - (a + b -1) % b;
 }
 /** @overload */
-static inline size_t roundUp(size_t a, unsigned int b)
+inline size_t roundUp(size_t a, unsigned int b)
 {
     return a + b - 1 - (a + b - 1) % b;
 }
@@ -513,36 +611,48 @@ Usage: `isAligned<sizeof(int)>(...)`
 
 @note Alignment(N) must be a power of 2 (2**k, 2^k)
 */
-template<int N, typename T> static inline
+template<int N, typename T> inline
 bool isAligned(const T& data)
 {
     CV_StaticAssert((N & (N - 1)) == 0, "");  // power of 2
     return (((size_t)data) & (N - 1)) == 0;
 }
 /** @overload */
-template<int N> static inline
+template<int N> inline
 bool isAligned(const void* p1)
 {
     return isAligned<N>((size_t)p1);
 }
 /** @overload */
-template<int N> static inline
+template<int N> inline
 bool isAligned(const void* p1, const void* p2)
 {
     return isAligned<N>(((size_t)p1)|((size_t)p2));
 }
 /** @overload */
-template<int N> static inline
+template<int N> inline
 bool isAligned(const void* p1, const void* p2, const void* p3)
 {
     return isAligned<N>(((size_t)p1)|((size_t)p2)|((size_t)p3));
 }
 /** @overload */
-template<int N> static inline
+template<int N> inline
 bool isAligned(const void* p1, const void* p2, const void* p3, const void* p4)
 {
     return isAligned<N>(((size_t)p1)|((size_t)p2)|((size_t)p3)|((size_t)p4));
 }
+
+/*! @brief Flags that allow to modify some functions' behavior. Used as set of flags.
+*/
+enum AlgorithmHint {
+    ALGO_HINT_DEFAULT = 0, //!< Default algorithm behaviour defined during OpenCV build
+    ALGO_HINT_ACCURATE = 1, //!< Use generic portable implementation
+    ALGO_HINT_APPROX = 2, //!< Allow alternative approximations to get faster implementation. Behaviour and result depends on a platform
+};
+
+/*! @brief Returns AlgorithmHint defined during OpenCV compilation. Defines #ALGO_HINT_DEFAULT behavior.
+ */
+CV_EXPORTS_W AlgorithmHint getDefaultAlgorithmHint();
 
 /** @brief Enables or disables the optimized code.
 
@@ -565,7 +675,11 @@ The function returns true if the optimized code is enabled. Otherwise, it return
  */
 CV_EXPORTS_W bool useOptimized();
 
-static inline size_t getElemSize(int type) { return (size_t)CV_ELEM_SIZE(type); }
+/** @brief Returns matrix element size.
+ * Returns matrix element size including channels. Analog of CV_ELEM_SIZE macro. Example: getElemSize(CV_32SC3) returns 12.
+ * @param type Matrix data type, e.g. CV_8UC3.
+ */
+inline size_t getElemSize(int type) { return (size_t)CV_ELEM_SIZE(type); }
 
 /////////////////////////////// Parallel Primitives //////////////////////////////////
 
@@ -606,7 +720,7 @@ public:
 };
 
 //! @ingroup core_parallel
-static inline
+inline
 void parallel_for_(const Range& range, std::function<void(const Range&)> functor, double nstripes=-1.)
 {
     parallel_for_(range, ParallelLoopBodyLambdaWrapper(functor), nstripes);
@@ -696,9 +810,11 @@ void Mat::forEach_impl(const Functor& operation) {
 
             _Tp* pixel = &(mat->template at<_Tp>(idx));
             const _Tp* const pixel_end = pixel + COLS;
+            // a 1D Mat has a single index, so count along idx[0]
+            const int col_idx = mat->dims == 1 ? 0 : 1;
             while(pixel < pixel_end) {
                 op(*pixel++, static_cast<const int*>(idx));
-                idx[1]++;
+                idx[col_idx]++;
             }
         }
         PixelOperationWrapper& operator=(const PixelOperationWrapper &) {
@@ -773,7 +889,7 @@ The sample below demonstrates how to use CommandLineParser:
 The keys parameter is a string containing several blocks, each one is enclosed in curly braces and
 describes one argument. Each argument contains three parts separated by the `|` symbol:
 
--# argument names is a space-separated list of option synonyms (to mark argument as positional, prefix it with the `@` symbol)
+-# argument names is a list of option synonyms separated by standard space characters ' ' (to mark argument as positional, prefix it with the `@` symbol)
 -# default value will be used if the argument was not provided (can be empty)
 -# help message (can be empty)
 
@@ -796,6 +912,8 @@ For example:
 Note that there are no default values for `help` and `timestamp` so we can check their presence using the `has()` method.
 Arguments with default values are considered to be always present. Use the `get()` method in these cases to check their
 actual value instead.
+Note that whitespace characters other than standard spaces are considered part of the string.
+Additionally, leading and trailing standard spaces around the help messages are ignored.
 
 String keys like `get<String>("@image1")` return the empty string `""` by default - even with an empty default value.
 Use the special `<none>` default value to enforce that the returned string must not be empty. (like in `get<String>("@image2")`)
@@ -971,22 +1089,32 @@ template<typename _Tp, size_t fixed_size> inline
 AutoBuffer<_Tp, fixed_size>::AutoBuffer()
 {
     ptr = buf;
-    sz = fixed_size;
+    sz = 0;
+    cap = fixed_size;
 }
 
 template<typename _Tp, size_t fixed_size> inline
 AutoBuffer<_Tp, fixed_size>::AutoBuffer(size_t _size)
 {
     ptr = buf;
-    sz = fixed_size;
+    sz = 0;
+    cap = fixed_size;
     allocate(_size);
+}
+
+template<typename _Tp, size_t fixed_size> inline
+AutoBuffer<_Tp, fixed_size>::AutoBuffer(size_t _size, const _Tp& value)
+                            :AutoBuffer<_Tp, fixed_size>(_size)
+{
+    std::fill(begin(), end(), value);
 }
 
 template<typename _Tp, size_t fixed_size> inline
 AutoBuffer<_Tp, fixed_size>::AutoBuffer(const AutoBuffer<_Tp, fixed_size>& abuf )
 {
     ptr = buf;
-    sz = fixed_size;
+    sz = 0;
+    cap = fixed_size;
     allocate(abuf.size());
     for( size_t i = 0; i < sz; i++ )
         ptr[i] = abuf.ptr[i];
@@ -1012,17 +1140,8 @@ AutoBuffer<_Tp, fixed_size>::~AutoBuffer()
 template<typename _Tp, size_t fixed_size> inline void
 AutoBuffer<_Tp, fixed_size>::allocate(size_t _size)
 {
-    if(_size <= sz)
-    {
-        sz = _size;
-        return;
-    }
-    deallocate();
-    sz = _size;
-    if(_size > fixed_size)
-    {
-        ptr = new _Tp[_size];
-    }
+    resize(_size);      // set the size (resize grows capacity as needed, preserves content); the new
+                        // tail is raw for trivial types - AutoBuffer is a scratch buffer, callers fill it
 }
 
 template<typename _Tp, size_t fixed_size> inline void
@@ -1032,37 +1151,71 @@ AutoBuffer<_Tp, fixed_size>::deallocate()
     {
         delete[] ptr;
         ptr = buf;
-        sz = fixed_size;
     }
+    sz = 0;
+    cap = fixed_size;
+}
+
+template<typename _Tp, size_t fixed_size> inline void
+AutoBuffer<_Tp, fixed_size>::reserve(size_t _cap)
+{
+    if( _cap <= cap )       // never shrink; _cap > cap implies _cap > fixed_size, so always heap
+        return;
+    _Tp* prevptr = ptr;
+    ptr = new _Tp[_cap];
+    // only the LIVE elements [0, sz) are copied - for trivial types the inline buf tail beyond sz
+    // is intentionally raw (AutoBuffer is a scratch buffer), which gcc's -Wmaybe-uninitialized
+    // cannot prove when it inlines a grow-from-inline-storage call chain; the annotation below
+    // documents exactly that, it does not change behavior
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
+#endif
+    for( size_t i = 0; i < sz; i++ )    // preserve the live elements
+        ptr[i] = prevptr[i];
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+    if( prevptr != buf )
+        delete[] prevptr;
+    cap = _cap;
 }
 
 template<typename _Tp, size_t fixed_size> inline void
 AutoBuffer<_Tp, fixed_size>::resize(size_t _size)
 {
-    if(_size <= sz)
+    if(_size <= sz)         // shrink: keep the capacity and the surviving content
     {
         sz = _size;
         return;
     }
-    size_t i, prevsize = sz, minsize = MIN(prevsize, _size);
-    _Tp* prevptr = ptr;
-
-    ptr = _size > fixed_size ? new _Tp[_size] : buf;
+    if(_size > cap)         // grow with geometric slack (like push_back) so incremental
+        reserve(cap + cap/2 > _size ? cap + cap/2 : _size);   // resize(size()+delta) loops don't realloc every step
     sz = _size;
+    // !!! DO NOT ADD ANY INITIALIZATION OF THE NEW TAIL HERE (e.g. `for(i=sz..) ptr[i]=_Tp();`) !!!
+    // AutoBuffer IS A RAW SCRATCH BUFFER. Value-initializing the tail zero-fills it on EVERY grow, which
+    // silently dominates the cost of small allocations (measured: ~1.2us per few-KB resize) and there is
+    // NOTHING to init anyway - callers write before they read. Class-type elements are already
+    // constructed by `new _Tp[]` / the inline array. If you truly need filled slots, call the two-arg
+    // overload resize(size, value) EXPLICITLY.
+}
 
-    if( ptr != prevptr )
-        for( i = 0; i < minsize; i++ )
-            ptr[i] = prevptr[i];
-    for( i = prevsize; i < _size; i++ )
-        ptr[i] = _Tp();
-
-    if( prevptr != buf )
-        delete[] prevptr;
+template<typename _Tp, size_t fixed_size> inline void
+AutoBuffer<_Tp, fixed_size>::resize(size_t _size, const _Tp& value)
+{
+    const size_t old = sz;
+    resize(_size);
+    for( size_t i = old; i < _size; i++ )   // fill every newly exposed slot
+        ptr[i] = value;
 }
 
 template<typename _Tp, size_t fixed_size> inline size_t
 AutoBuffer<_Tp, fixed_size>::size() const
 { return sz; }
+
+template<typename _Tp, size_t fixed_size> inline size_t
+AutoBuffer<_Tp, fixed_size>::capacity() const
+{ return cap; }
 
 //! @endcond
 

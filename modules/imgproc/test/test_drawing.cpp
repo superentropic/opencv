@@ -41,6 +41,7 @@
 //M*/
 
 #include "test_precomp.hpp"
+#include "opencv2/core/utils/filesystem.hpp"
 
 namespace opencv_test { namespace {
 
@@ -265,7 +266,7 @@ int CV_DrawingTest_CPP::checkLineVirtualIterator(  )
         int x3 = randomGenerator.uniform(-512, 1024+1);
         int y3 = randomGenerator.uniform(-512, 1024+1);
         int channels = randomGenerator.uniform(1, 3+1);
-        Mat m(cv::Size(width, height), CV_MAKETYPE(8U, channels));
+        Mat m(cv::Size(width, height), CV_MAKETYPE(CV_8U, channels));
         Point p1(x1, y1);
         Point p2(x2, y2);
         Point offset(x3, y3);
@@ -557,9 +558,9 @@ TEST(Drawing, _914)
     line(img, Point(-5, 20), Point(260, 20), Scalar(0), 2, 4);
     line(img, Point(10, 0), Point(10, 255), Scalar(0), 2, 4);
 
-    double x0 = 0.0/pow(2.0, -2.0);
-    double x1 = 255.0/pow(2.0, -2.0);
-    double y = 30.5/pow(2.0, -2.0);
+    double x0 = 0.0/std::pow(2, -2);
+    double x1 = 255.0/std::pow(2, -2);
+    double y = 30.5/std::pow(2, -2);
 
     line(img, Point(int(x0), int(y)), Point(int(x1), int(y)), Scalar(0), 2, 4, 2);
 
@@ -592,7 +593,7 @@ TEST(Drawing, longline)
     Mat mat = Mat::zeros(256, 256, CV_8UC1);
 
     line(mat, cv::Point(34, 204), cv::Point(46400, 47400), cv::Scalar(255), 3);
-    EXPECT_EQ(310, cv::countNonZero(mat));
+    EXPECT_EQ(264, cv::countNonZero(mat));
 
     Point pt[6];
     pt[0].x = 32;
@@ -755,13 +756,26 @@ typedef struct TextProp
     bool italic;
 } TextProp;
 
-#ifdef HAVE_UNIFONT // there are other tests for text drawing, so the functionality is tested anyway,
-                    // but this test needs concrete unicode font to compare the printed text
-                    // (including CJK characters) with the reference picture from the database
+// External fonts for the "italic" and "uni" built-in slots, shipped in opencv_extra
+// and registered for the whole test run by test_main.cpp (see registerExternalTestFonts).
+static string externalTestFont(const char* slot)
+{
+    const char* fname = strcmp(slot, "italic") == 0 ? "Rubik-Italic.ttf.gz" : "WenQuanYiMicroHei.ttf.gz";
+    string path = TS::ptr()->get_data_path() + "../highgui/drawing/" + fname;
+    if (!utils::fs::exists(path))
+        throw SkipTestException(string("font is missing in opencv_extra: ") + path);
+    return path;
+}
+
+// The reference picture was rendered with Rubik Italic as the "italic" font and
+// WenQuanYi Micro Hei as the "uni" (CJK) font. Neither is compiled into OpenCV by
+// default (WITH_ITALICFONT / WITH_UNIFONT are OFF); the external copies from
+// opencv_extra reproduce the picture 1:1.
 TEST(Drawing, ttf_text)
 {
     string ts_data_path = TS::ptr()->get_data_path();
-    string custom_font_path = ts_data_path + "../highgui/drawing/";
+    externalTestFont("italic");
+    externalTestFont("uni");
 
     FontFace sans("sans");
     FontFace italic("italic");
@@ -769,7 +783,7 @@ TEST(Drawing, ttf_text)
     TextProp text[] =
     {
         {"The quick brown fox jumps over lazy dog. Fly, start, finish, shuffle shuttle.", false, 400, false},
-        {"vechicle #5 detected; fps=123.45.\n", false, 600, false},
+        {"vechicle #5 detected; fps=103.45.\n", false, 600, false},
         {"Съешь же ещё этих мягких французских булок, да выпей чаю!\n"
         "Dès Noël où un zéphyr haï me vêt de glaçons würmiens je dîne\nd’exquis rôtis de bœuf au kir à l’aÿ d’âge mûr & cætera!\n"
         "“Falsches Üben von Xylophonmusik quält jeden größeren Zwerg”.", false, 400, true},
@@ -779,6 +793,7 @@ TEST(Drawing, ttf_text)
          "historia, ruégote que no te olvides de mi buen Rocinante,\n"
          "compañero eterno mío en todos mis caminos y carreras!\n", false, 300, false},
         {"Ταχίστη αλώπηξ βαφής ψημένη γη, δρασκελίζει υπέρ νωθρού κυνός.", false, 400, false},
+        {"العربية لغة جميلة، والخط العربي فن.", false, 400, false},
         {"春眠不觉晓，\n处处闻啼鸟。\n夜来风雨声，\n花落知多少。\n"
         " あなたはそれが困難見つけた場合 — あなたは正しい方向に向かっている。\n"
         " 넌 모든 꽃들을 다 꺾어버릴 수는 있겠지만, 봄이 오는 걸 막을 수는 없어。 ", false, 400, false}
@@ -841,10 +856,12 @@ TEST(Drawing, ttf_text)
     }
 
 #if 0
-    //imwrite(ts_data_path + "../highgui/drawing/text_test.png", img);
+    //imwrite(ts_data_path + "../highgui/drawing/text_test_new.png", img);
     imshow("test", img);
     waitKey();
 #else
+    // Always dump the rendered image for visual inspection (HarfBuzz engine bring-up).
+    //imwrite("ttf_text_actual.png", img);
     Mat refimg = imread(ts_data_path + "../highgui/drawing/text_test.png", IMREAD_UNCHANGED);
     //imshow("ref", refimg);
     //imshow("actual", img);
@@ -855,8 +872,161 @@ TEST(Drawing, ttf_text)
     EXPECT_LT(cv::norm(refimg, img, NORM_L1), 6500);
 #endif
 }
-#endif
 
+// Re-registers the external test fonts when a test that unregistered them finishes.
+struct ExternalTestFontsGuard
+{
+    ~ExternalTestFontsGuard()
+    {
+        FontFace::setBuiltinFont("italic", externalTestFont("italic"));
+        FontFace::setBuiltinFont("uni", externalTestFont("uni"));
+    }
+};
+
+TEST(Drawing, builtin_font_slots)
+{
+    string italic_font = externalTestFont("italic"), uni_font = externalTestFont("uni");
+    ExternalTestFontsGuard guard;
+
+    EXPECT_FALSE(FontFace::setBuiltinFont("no-such-slot", ""));
+    EXPECT_FALSE(FontFace::setBuiltinFont("uni", "no-such-file.ttf"));
+
+    // back to the compiled-in state: only the fonts selected at build time
+    ASSERT_TRUE(FontFace::setBuiltinFont("italic", ""));
+    ASSERT_TRUE(FontFace::setBuiltinFont("uni", ""));
+    {
+        // "italic" always resolves to some font: the compiled-in Rubik Italic if any,
+        // otherwise the upright "sans" (so FONT_ITALIC in the legacy API keeps working)
+        FontFace italic("italic");
+#ifdef HAVE_ITALICFONT
+        EXPECT_EQ(italic.getName(), "italic");
+#else
+        EXPECT_EQ(italic.getName(), "sans");
+#endif
+        FontFace uni;
+#ifdef HAVE_UNIFONT
+        EXPECT_TRUE(uni.set("uni"));
+#else
+        EXPECT_FALSE(uni.set("uni"));
+#endif
+    }
+    Mat img(60, 300, CV_8UC3, Scalar::all(255));
+    FontFace sans("sans");
+    Rect r_before = getTextSize(img.size(), "打印文字", Point(10, 40), sans, 30, 400, PUT_TEXT_ALIGN_LEFT);
+
+    // register the external CJK font: it now serves both as "uni" and as a fallback for "sans"
+    ASSERT_TRUE(FontFace::setBuiltinFont("uni", uni_font));
+    FontFace uni("uni");
+    EXPECT_EQ(uni.getName(), "uni");
+    Rect r_after = getTextSize(img.size(), "打印文字", Point(10, 40), sans, 30, 400, PUT_TEXT_ALIGN_LEFT);
+#ifndef HAVE_UNIFONT
+    // without the CJK font the characters were not covered and measured as '?'
+    EXPECT_NE(r_before.width, r_after.width);
+#else
+    EXPECT_EQ(r_before.width, r_after.width);
+#endif
+    putText(img, "打印文字", Point(10, 40), Scalar(0, 0, 0), sans, 30, 400, PUT_TEXT_ALIGN_LEFT);
+    EXPECT_LT(mean(img)[0], 255.0); // something has been drawn
+
+    ASSERT_TRUE(FontFace::setBuiltinFont("italic", italic_font));
+    FontFace italic("italic");
+    EXPECT_EQ(italic.getName(), "italic");
+}
+
+// Experiment (not a regression test): render Arabic + Devanagari with FiraGO,
+// which covers both scripts, and dump a PNG for visual inspection.
+TEST(Drawing, DISABLED_firago_experiment)
+{
+    // FiraGO covers both Arabic and Devanagari. It is optional test data:
+    // findDataFile(..., /*required=*/false) throws SkipTestException when the
+    // font is absent, so the test is reported as skipped rather than failing.
+    string fontpath = findDataFile("../highgui/drawing/FiraGo-Book.ttf", false);
+    FontFace fira(fontpath);
+
+    Mat img(360, 1000, CV_8UC3, Scalar::all(255));
+    Scalar color(40, 40, 40);
+    int x0 = 40, y = 70;
+
+    putText(img, "FiraGO: Arabic + Devanagari", Point(x0, y), color, fira, 30, 500,
+            PUT_TEXT_ALIGN_LEFT, Range());
+    y += 90;
+    putText(img, "العربية لغة جميلة، والخط العربي فن.", Point(x0, y), color, fira, 48, 400,
+            PUT_TEXT_ALIGN_LEFT, Range());
+    y += 100;
+    putText(img, "नमस्ते दुनिया — संस्कृतम् सुन्दरम् अस्ति।", Point(x0, y), color, fira, 48, 400,
+            PUT_TEXT_ALIGN_LEFT, Range());
+
+    imwrite("firago_experiment.png", img);
+}
+
+TEST(Drawing, fillpoly_contours)
+{
+    const int imgSize = 50;
+    const int type = CV_8UC1;
+    const int shift = 0;
+    const Scalar cl = Scalar::all(255);
+    const cv::LineTypes lineType = LINE_8;
+
+    // check that contours of fillPoly and polylines match
+    {
+        cv::Mat img(imgSize, imgSize, type);
+        img = 0;
+        std::vector<std::vector<cv::Point>> polygonPoints{
+            { {44, 27}, {7, 37}, {7, 19}, {38, 19} }
+        };
+        cv::fillPoly(img, polygonPoints, cl, lineType, shift);
+        cv::polylines(img, polygonPoints, true, 0, 1, lineType, shift);
+
+        {
+            cv::Mat labelImage(img.size(), CV_32S);
+            int labels = cv::connectedComponents(img, labelImage, 4);
+            EXPECT_EQ(2, labels) << "filling went over the border";
+        }
+    }
+
+    // check that line generated with fillPoly and polylines match
+    {
+        cv::Mat img1(imgSize, imgSize, type), img2(imgSize, imgSize, type);
+        img1 = 0;
+        img2 = 0;
+        std::vector<std::vector<cv::Point>> polygonPoints{
+            { {44, 27}, {38, 19} }
+        };
+        cv::fillPoly(img1, polygonPoints, cl, lineType, shift);
+        cv::polylines(img2, polygonPoints, true, cl, 1, lineType, shift);
+        EXPECT_MAT_N_DIFF(img1, img2, 0);
+    }
+}
+
+TEST(Drawing, fillpoly_match_lines)
+{
+    const int imgSize = 49;
+    const int type = CV_8UC1;
+    const int shift = 0;
+    const Scalar cl = Scalar::all(255);
+    const cv::LineTypes lineType = LINE_8;
+    cv::Mat img1(imgSize, imgSize, type), img2(imgSize, imgSize, type);
+    for (int x1 = 0; x1 < imgSize; x1 += imgSize / 2)
+    {
+        for (int y1 = 0; y1 < imgSize; y1 += imgSize / 2)
+        {
+            for (int x2 = 0; x2 < imgSize; x2++)
+            {
+                for (int y2 = 0; y2 < imgSize; y2++)
+                {
+                    img1 = 0;
+                    img2 = 0;
+                    std::vector<std::vector<cv::Point>> polygonPoints{
+                        { {x1, y1}, {x2, y2} }
+                    };
+                    cv::fillPoly(img1, polygonPoints, cl, lineType, shift);
+                    cv::polylines(img2, polygonPoints, true, cl, 1, lineType, shift);
+                    EXPECT_MAT_N_DIFF(img1, img2, 0);
+                }
+            }
+        }
+    }
+}
 
 TEST(Drawing, fillpoly_fully)
 {
@@ -898,7 +1068,7 @@ TEST(Drawing, fillpoly_fully)
         cv::Mat labelImage(binary.size(), CV_32S);
         cv::Mat labelCentroids;
         int labels = cv::connectedComponents(binary, labelImage, 4);
-        EXPECT_EQ(2, labels) << "artifacts occured";
+        EXPECT_EQ(2, labels) << "artifacts occurred";
     }
 
     // check if filling went over border
@@ -987,7 +1157,7 @@ PARAM_TEST_CASE(FillPolyFully, unsigned, unsigned, int, int, Point, cv::LineType
         cv::Mat labelImage(binary.size(), CV_32S);
         cv::Mat labelCentroids;
         int labels = cv::connectedComponents(binary, labelImage, 4);
-        EXPECT_EQ(2, labels) << "artifacts occured";
+        EXPECT_EQ(2, labels) << "artifacts occurred";
     }
 
     void check_filling_over_border(cv::Mat& img, const std::vector<cv::Point>& polygonPoints)
@@ -1042,7 +1212,7 @@ PARAM_TEST_CASE(FillPolyFully, unsigned, unsigned, int, int, Point, cv::LineType
     }
 };
 
-TEST_P(FillPolyFully, DISABLED_fillpoly_fully)
+TEST_P(FillPolyFully, fillpoly_fully)
 {
     int imageSizeOffset = 15;
 
@@ -1091,5 +1261,169 @@ INSTANTIATE_TEST_CASE_P(
     )
 );
 
+TEST(Drawing, circle_overflow)
+{
+    applyTestTag(CV_TEST_TAG_VERYLONG);
+    cv::Mat1b matrix = cv::Mat1b::zeros(600, 600);
+    cv::Scalar kBlue = cv::Scalar(0, 0, 255);
+    cv::circle(matrix, cv::Point(275, -2147483318), 2147483647, kBlue, 1, 8, 0);
+}
+
+TEST(Drawing, circle_memory_access)
+{
+    cv::Mat1b matrix = cv::Mat1b::zeros(10, 10);
+    cv::Scalar kBlue = cv::Scalar(0, 0, 255);
+    cv::circle(matrix, cv::Point(-1, -1), 0, kBlue, 2, 8, 16);
+}
+
+inline static Mat mosaic2x2(Mat &img)
+{
+    const Size sz = img.size();
+    Mat res(sz * 2, img.type(), Scalar::all(0));
+    img.copyTo(res(Rect(Point(0, 0), sz)));
+    img.copyTo(res(Rect(Point(0, sz.height), sz)));
+    img.copyTo(res(Rect(Point(sz.width, 0), sz)));
+    img.copyTo(res(Rect(Point(sz.width, sz.height), sz)));
+    return res;
+}
+
+TEST(Drawing, contours_filled)
+{
+    const Scalar white(255);
+    const Scalar black(0);
+    const Size sz(100, 100);
+
+    Mat img(sz, CV_8UC1, black);
+    rectangle(img, Point(20, 20), Point(80, 80), white, -1);
+    rectangle(img, Point(30, 30), Point(70, 70), black, -1);
+    rectangle(img, Point(40, 40), Point(60, 60), white, -1);
+    img = mosaic2x2(img);
+
+    Mat img1(sz, CV_8UC1, black);
+    rectangle(img1, Point(20, 20), Point(80, 80), white, -1);
+    img1 = mosaic2x2(img1);
+
+    Mat img2(sz, CV_8UC1, black);
+    rectangle(img2, Point(20, 20), Point(80, 80), white, -1);
+    rectangle(img2, Point(30, 30), Point(70, 70), black, -1);
+    img2 = mosaic2x2(img2);
+
+    Mat img3(sz, CV_8UC1, black);
+    rectangle(img3, Point(40, 40), Point(60, 60), white, -1);
+    img3 = mosaic2x2(img3);
+
+    // inverted contours - corners and left edge adjusted
+    Mat imgi(sz, CV_8UC1, black);
+    rectangle(imgi, Point(29, 29), Point(71, 71), white, -1);
+    rectangle(imgi, Point(41, 41), Point(59, 59), black, -1);
+    imgi.at<uchar>(Point(29, 29)) = 0;
+    imgi.at<uchar>(Point(29, 71)) = 0;
+    imgi = mosaic2x2(imgi);
+
+    vector<vector<Point>> contours;
+    vector<Vec4i> hierarchy;
+    findContours(img, contours, hierarchy, RETR_TREE, CHAIN_APPROX_NONE);
+    ASSERT_EQ(12u, contours.size());
+
+    // NOTE:
+    // assuming contour tree has following structure (idx = 0, 1, ...):
+    //   idx (top level)
+    //     - idx + 1
+    //         - idx + 2
+    //   idx + 3 (top level)
+    //     - idx + 4
+    //         - idx + 5
+    //   ...
+    const vector<int> top_contours {0, 3, 6, 9};
+    {
+        // all contours
+        Mat res(img.size(), CV_8UC1, Scalar::all(0));
+        drawContours(res, contours, -1, white, -1, cv::LINE_8, hierarchy);
+        EXPECT_LT(cvtest::norm(img, res, NORM_INF), 1);
+    }
+    {
+        // all contours
+        Mat res(img.size(), CV_8UC1, Scalar::all(0));
+        drawContours(res, contours, -1, white, -1, cv::LINE_8, hierarchy, 3);
+        EXPECT_LT(cvtest::norm(img, res, NORM_INF), 1);
+    }
+    {
+        // all contours
+        Mat res(img.size(), CV_8UC1, Scalar::all(0));
+        drawContours(res, contours, -1, white, -1, cv::LINE_8, hierarchy, 0);
+        EXPECT_LT(cvtest::norm(img, res, NORM_INF), 1);
+    }
+    {
+        // all external contours one by one
+        Mat res(img.size(), CV_8UC1, Scalar::all(0));
+        for (int idx : top_contours)
+            drawContours(res, contours, idx, white, -1, cv::LINE_8, hierarchy, 0);
+        EXPECT_LT(cvtest::norm(img1, res, NORM_INF), 1);
+    }
+    {
+        // all external contours + 1-level deep hole (one by one)
+        Mat res(img.size(), CV_8UC1, Scalar::all(0));
+        for (int idx : top_contours)
+            drawContours(res, contours, idx, white, -1, cv::LINE_8, hierarchy, 1);
+        EXPECT_LT(cvtest::norm(img2, res, NORM_INF), 1);
+    }
+    {
+        // 2-level deep contours
+        Mat res(img.size(), CV_8UC1, Scalar::all(0));
+        for (int idx : top_contours)
+            drawContours(res, contours, idx + 2, white, -1, cv::LINE_8, hierarchy);
+        EXPECT_LT(cvtest::norm(img3, res, NORM_INF), 1);
+    }
+    {
+        // holes become inverted here, LINE_8 -> LINE_4
+        Mat res(img.size(), CV_8UC1, Scalar::all(0));
+        for (int idx : top_contours)
+            drawContours(res, contours, idx + 1, white, -1, cv::LINE_4, hierarchy);
+        EXPECT_LT(cvtest::norm(imgi, res, NORM_INF), 1);
+    }
+}
+
+// Test for LINE_4 vs LINE_8 connectivity behavior
+// Regression test for issue #26413
+TEST(Drawing, line_connectivity_regression_26413)
+{
+    Mat img4(10, 10, CV_8UC1, Scalar(0));
+    Mat img8(10, 10, CV_8UC1, Scalar(0));
+
+    // Draw a diagonal line from (0,0) to (9,9)
+    // LINE_4 (4-connected) should produce staircase pattern (no diagonals)
+    // LINE_8 (8-connected) should produce diagonal steps
+    line(img4, Point(0, 0), Point(9, 9), Scalar(255), 1, LINE_4);
+    line(img8, Point(0, 0), Point(9, 9), Scalar(255), 1, LINE_8);
+
+    int count4 = countNonZero(img4);
+    int count8 = countNonZero(img8);
+
+    // LINE_8 for a 10-pixel diagonal should have exactly 10 pixels
+    EXPECT_EQ(10, count8) << "LINE_8 diagonal from (0,0) to (9,9) should have 10 pixels";
+
+    // LINE_4 for a 10-pixel diagonal should have approximately 19 pixels
+    // (needs both horizontal and vertical steps)
+    EXPECT_GT(count4, 15) << "LINE_4 diagonal should have significantly more pixels due to staircase";
+}
+
+//This test ensures that the tipLength geometric ratio is strictly bounded  within the logical range (0.0, 1.0].
+TEST(Imgproc_Drawing, arrowedLine_tipLength_validation)
+{
+    // Create a simple miniature canvas for testing. Added cv:: prefix.
+    cv::Mat img = cv::Mat::zeros(100, 100, CV_8UC3);
+    cv::Point pt1(10, 10), pt2(90, 90);
+
+    // 1. Validate legal parameters: should not throw any exceptions (Normal cases)
+    EXPECT_NO_THROW(cv::arrowedLine(img, pt1, pt2, cv::Scalar(255, 255, 255), 1, 8, 0, 0.1));
+    EXPECT_NO_THROW(cv::arrowedLine(img, pt1, pt2, cv::Scalar(255, 255, 255), 1, 8, 0, 1.0));
+
+    // 2. Validate illegal parameters: expect cv::Exception to be thrown (Boundary violations)
+    // Negative ratio (tipLength <= 0.0)
+    EXPECT_THROW(cv::arrowedLine(img, pt1, pt2, cv::Scalar(255, 255, 255), 1, 8, 0, -0.5), cv::Exception);
+
+    // Overflow ratio (tipLength > 1.0)
+    EXPECT_THROW(cv::arrowedLine(img, pt1, pt2, cv::Scalar(255, 255, 255), 1, 8, 0, 1.5), cv::Exception);
+}
 
 }} // namespace

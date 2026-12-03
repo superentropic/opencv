@@ -75,9 +75,9 @@ static void d2xy(int n, int d, int *x, int *y)
     }
 }
 
-TEST(Imgproc_FindContours, hilbert)
+static Mat draw_hilbert(int n = 64, int scale = 10)
 {
-    int n = 64, n2 = n*n, scale = 10, w = (n + 2)*scale;
+    int n2 = n*n, w = (n + 2)*scale;
     Point ofs(scale, scale);
     Mat img(w, w, CV_8U);
     img.setTo(Scalar::all(0));
@@ -91,13 +91,19 @@ TEST(Imgproc_FindContours, hilbert)
         p = q;
     }
     dilate(img, img, Mat());
+    return img;
+}
+
+TEST(Imgproc_FindContours, hilbert)
+{
+    Mat img = draw_hilbert();
     vector<vector<Point> > contours;
+
+    findContours(img, contours, noArray(), RETR_LIST, CHAIN_APPROX_NONE);
+    ASSERT_EQ(1, (int)contours.size());
+    ASSERT_EQ(78632, (int)contours[0].size());
+
     findContours(img, contours, noArray(), RETR_LIST, CHAIN_APPROX_SIMPLE);
-    printf("ncontours = %d, contour[0].npoints=%d\n", (int)contours.size(), (int)contours[0].size());
-    img.setTo(Scalar::all(0));
-
-    drawContours(img, contours, 0, Scalar::all(255), 1);
-
     ASSERT_EQ(1, (int)contours.size());
     ASSERT_EQ(9832, (int)contours[0].size());
 }
@@ -117,6 +123,35 @@ TEST(Imgproc_FindContours, border)
     }
 
     ASSERT_EQ(0, cvtest::norm(img, img_draw_contours, NORM_INF));
+}
+
+TEST(Imgproc_FindContours, empty_input)
+{
+    Mat empty;
+    std::vector<std::vector<Point> > contours(1, std::vector<Point>(1, Point(1, 2)));
+    std::vector<Vec4i> hierarchy(1, Vec4i(0, 0, 0, 0));
+
+    // General path (with hierarchy)
+    findContours(empty, contours, hierarchy, RETR_TREE, CHAIN_APPROX_SIMPLE);
+    EXPECT_TRUE(contours.empty());
+    EXPECT_TRUE(hierarchy.empty());
+
+    // Fast path (RETR_LIST without hierarchy -> findTRUContours)
+    contours.assign(1, std::vector<Point>(1, Point(1, 2)));
+    findContours(empty, contours, RETR_LIST, CHAIN_APPROX_SIMPLE, Point(3, 4));
+    EXPECT_TRUE(contours.empty());
+
+    // RETR_FLOODFILL with empty CV_32SC1
+    Mat empty32s(0, 0, CV_32SC1);
+    contours.assign(1, std::vector<Point>(1, Point(1, 2)));
+    hierarchy.assign(1, Vec4i(0, 0, 0, 0));
+    findContours(empty32s, contours, hierarchy, RETR_FLOODFILL, CHAIN_APPROX_SIMPLE);
+    EXPECT_TRUE(contours.empty());
+    EXPECT_TRUE(hierarchy.empty());
+
+    // Empty input still goes through type/mode validation
+    EXPECT_THROW(findContours(Mat(0, 0, CV_32FC1), contours, hierarchy, RETR_TREE, CHAIN_APPROX_SIMPLE), cv::Exception);
+    EXPECT_THROW(findContours(empty, contours, hierarchy, RETR_FLOODFILL, CHAIN_APPROX_SIMPLE), cv::Exception);
 }
 
 TEST(Imgproc_FindContours, regression_4363_shared_nbd)
@@ -164,22 +199,53 @@ TEST(Imgproc_FindContours, regression_4363_shared_nbd)
 
     if (found)
     {
+        ASSERT_EQ(contours.size(), hierarchy.size());
         EXPECT_LT(hierarchy[index][3], 0) << "Desired result: (7,9) has no parent - Actual result: parent of (7,9) is another contour. index = " << index;
     }
 }
 
-TEST(Imgproc_PointPolygonTest, regression_10222)
+TEST(Imgproc_DrawContours, regression_26264)
 {
-    vector<Point> contour;
-    contour.push_back(Point(0, 0));
-    contour.push_back(Point(0, 100000));
-    contour.push_back(Point(100000, 100000));
-    contour.push_back(Point(100000, 50000));
-    contour.push_back(Point(100000, 0));
+    Mat img = draw_hilbert(32);
+    img.push_back(~img);
 
-    const Point2f point(40000, 40000);
-    const double result = cv::pointPolygonTest(contour, point, false);
-    EXPECT_GT(result, 0) << "Desired result: point is inside polygon - actual result: point is not inside polygon";
+    for (int i = 50; i < 200; i += 17)
+    {
+        rectangle(img, Rect(i, i, img.cols - (i*2), img.rows - (i*2)), Scalar(0), 7);
+        rectangle(img, Rect(i, i, img.cols - (i*2), img.rows - (i*2)), Scalar(255), 1);
+    }
+
+    vector<vector<Point> > contours;
+    vector<Vec4i> hierarchy;
+    findContours(img, contours, hierarchy, RETR_TREE, CHAIN_APPROX_SIMPLE);
+    img.setTo(Scalar::all(0));
+    Mat img1 = img.clone();
+    Mat img2 = img.clone();
+    Mat img3 = img.clone();
+
+    int idx = 0;
+    while (idx >= 0)
+    {
+        drawContours(img, contours, idx, Scalar::all(255), FILLED, LINE_8, hierarchy);
+        drawContours(img2, contours, idx, Scalar::all(255), 1, LINE_8, hierarchy);
+        idx = hierarchy[idx][0];
+    }
+
+    drawContours(img1, contours, -1, Scalar::all(255), FILLED, LINE_8, hierarchy);
+    drawContours(img3, contours, -1, Scalar::all(255), 1, LINE_8, hierarchy);
+    ASSERT_EQ(0, cvtest::norm(img, img1, NORM_INF));
+    ASSERT_EQ(0, cvtest::norm(img2, img3, NORM_INF));
+}
+
+TEST(Imgproc_DrawContours, MatListOfMatIntScalarInt)
+{
+    Mat gray0 = Mat::zeros(10, 10, CV_8U);
+    rectangle(gray0, Point(1, 2), Point(7, 8), Scalar(100));
+    vector<Mat> contours;
+    findContours(gray0, contours, noArray(), RETR_EXTERNAL, CHAIN_APPROX_SIMPLE);
+    drawContours(gray0, contours, -1, Scalar(0), FILLED);
+    int nz = countNonZero(gray0);
+    EXPECT_EQ(nz, 0);
 }
 
 }} // namespace

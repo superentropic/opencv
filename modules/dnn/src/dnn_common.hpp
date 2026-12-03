@@ -13,7 +13,8 @@
 namespace cv { namespace dnn {
 CV__DNN_INLINE_NS_BEGIN
 #define IS_DNN_OPENCL_TARGET(id) (id == DNN_TARGET_OPENCL || id == DNN_TARGET_OPENCL_FP16)
-#define IS_DNN_CPU_TARGET(id) (id == DNN_TARGET_CPU) // TODO: add DNN_TARGET_CPU_FP16
+#define IS_DNN_CPU_TARGET(id) (id == DNN_TARGET_CPU || id == DNN_TARGET_CPU_FP16)
+#define IS_DNN_VULKAN_TARGET(id) (id == DNN_TARGET_VULKAN)
 Mutex& getInitializationMutex();
 void initializeLayerFactory();
 
@@ -45,10 +46,12 @@ bool getParam_DNN_CHECK_NAN_INF_RAISE_ERROR();
 inline namespace detail {
 
 typedef std::vector<MatShape> ShapesVec;
+typedef std::vector<MatType> TypesVec;
 
 struct LayerShapes
 {
     ShapesVec in, out, internal;
+    TypesVec inTypes, outTypes, internalTypes;
     // No guarantees that layer which support in-place computations
     // will be computed in-place (input.data_ptr == output.data_ptr).
     // If layer said that it could work in-place and layers after it
@@ -144,7 +147,9 @@ static inline std::string toString(const Mat& blob, const std::string& name = st
     else if (blob.dims == 1)
     {
         Mat blob_ = blob;
-        blob_.dims = 2;  // hack
+        blob_.size.dims = blob_.dims = 2;  // hack
+        blob_.size[1] = blob_.size[0];
+        blob_.size[0] = 1;
         ss << blob_.t();
     }
     else
@@ -154,6 +159,26 @@ static inline std::string toString(const Mat& blob, const std::string& name = st
     return ss.str();
 }
 
+// Scalefactor is a common parameter used for data scaling. In OpenCV, we often use Scalar to represent it.
+// Because 0 is meaningless in scalefactor.
+// If the scalefactor is (x, 0, 0, 0), we convert it to (x, x, x, x). The following func will do this hack.
+static inline Scalar_<double> broadcastRealScalar(const Scalar_<double>& _scale)
+{
+    Scalar_<double> scale = _scale;
+    if (scale[1] == 0 && scale[2] == 0 && scale[3] == 0)
+    {
+        CV_Assert(scale[0] != 0 && "Scalefactor of 0 is meaningless.");
+        scale = Scalar_<double>::all(scale[0]);
+    }
+
+    return scale;
+}
+
+static inline void prindent(std::ostream& strm, int indent)
+{
+    for (int i = 0; i < indent; i++)
+        strm << ' ';
+}
 
 CV__DNN_INLINE_NS_END
 

@@ -62,6 +62,7 @@
 #include <gst/gst.h>
 #include <gst/gstbuffer.h>
 #include <gst/video/video.h>
+#include <gst/video/gstvideoencoder.h>
 #include <gst/audio/audio.h>
 #include <gst/app/gstappsink.h>
 #include <gst/app/gstappsrc.h>
@@ -114,6 +115,7 @@ template<> inline void GSafePtr_release<GstBuffer>(GstBuffer** pPtr) { if (pPtr)
 template<> inline void GSafePtr_release<GstSample>(GstSample** pPtr) { if (pPtr) { gst_sample_unref(*pPtr); *pPtr = NULL; } }
 template<> inline void GSafePtr_release<GstBus>(GstBus** pPtr) { if (pPtr) { gst_object_unref(G_OBJECT(*pPtr)); *pPtr = NULL; } }
 template<> inline void GSafePtr_release<GstMessage>(GstMessage** pPtr) { if (pPtr) { gst_message_unref(*pPtr); *pPtr = NULL; } }
+template<> inline void GSafePtr_release<GstQuery>(GstQuery** pPtr) { if (pPtr) { gst_query_unref(*pPtr); *pPtr = NULL; } }
 template<> inline void GSafePtr_release<GMainLoop>(GMainLoop** pPtr) { if (pPtr) { g_main_loop_unref(*pPtr); *pPtr = NULL; } }
 
 template<> inline void GSafePtr_release<GstEncodingVideoProfile>(GstEncodingVideoProfile** pPtr) { if (pPtr) { gst_encoding_profile_unref(*pPtr); *pPtr = NULL; } }
@@ -286,10 +288,10 @@ std::string get_gst_propname(int propId)
 {
     switch (propId)
     {
-    case CV_CAP_PROP_BRIGHTNESS: return "brightness";
-    case CV_CAP_PROP_CONTRAST: return "contrast";
-    case CV_CAP_PROP_SATURATION: return "saturation";
-    case CV_CAP_PROP_HUE: return "hue";
+    case CAP_PROP_BRIGHTNESS: return "brightness";
+    case CAP_PROP_CONTRAST: return "contrast";
+    case CAP_PROP_SATURATION: return "saturation";
+    case CAP_PROP_HUE: return "hue";
     default: return std::string();
     }
 }
@@ -313,6 +315,166 @@ static void find_hw_element(const GValue *item, gpointer va_type)
             *(int*)va_type = VIDEO_ACCELERATION_MFX;
         } else if (name_lower.find("d3d11") != std::string::npos) {
             *(int*)va_type = VIDEO_ACCELERATION_D3D11;
+        }
+    }
+}
+
+struct GstEncoderRequest
+{
+    int bitrate;
+    int crf;
+    int preset;
+    int gop_size;
+    int encoders_found;
+    bool error;
+};
+
+struct GstEncoderProps
+{
+    const char* factory;
+    const char* bitrate;
+    int bitrate_divisor;
+    const char* crf;
+    const char* preset;
+    const char* gop_size;
+};
+
+static const GstEncoderProps gst_encoder_props[] = {
+    { "x264enc", "bitrate",        1000, "quantizer", "speed-preset", "key-int-max" },
+    { "x265enc", "bitrate",        1000, NULL,        "speed-preset", "key-int-max" },
+    { "vp8enc",  "target-bitrate", 1,    "cq-level",  NULL,           "keyframe-max-dist" },
+    { "vp9enc",  "target-bitrate", 1,    "cq-level",  NULL,           "keyframe-max-dist" },
+    { "openh264enc",  "bitrate",        1,    NULL, NULL, "gop-size" },
+    { "vaapih264enc", "bitrate",        1000, NULL, NULL, "keyframe-period" },
+    { "vah264enc",    "bitrate",        1000, NULL, NULL, "key-int-max" },
+    { "svtav1enc",    "target-bitrate", 1000, NULL, NULL, NULL },
+    { "avenc_",       "bitrate",        1,    NULL, NULL, "gop-size" },
+};
+
+static const GstEncoderProps* find_gst_encoder_props(GstElement* element)
+{
+    GstElementFactory* factory = gst_element_get_factory(element);
+    if (!factory)
+        return NULL;
+    const gchar* name = gst_plugin_feature_get_name(GST_PLUGIN_FEATURE(factory));
+    for (size_t i = 0; i < sizeof(gst_encoder_props) / sizeof(gst_encoder_props[0]); i++)
+    {
+        const char* factory_name = gst_encoder_props[i].factory;
+        const size_t len = strlen(factory_name);
+        const bool is_prefix = factory_name[len - 1] == '_';
+        if (is_prefix ? strncmp(name, factory_name, len) == 0 : strcmp(name, factory_name) == 0)
+            return &gst_encoder_props[i];
+    }
+    return NULL;
+}
+
+inline static
+bool set_gst_property_if_supported(GstElement* element, const char* name, int value)
+{
+    if (!name)
+        return false;
+    GParamSpec* pspec = g_object_class_find_property(G_OBJECT_GET_CLASS(element), name);
+    if (!pspec)
+        return false;
+    const GType type = G_PARAM_SPEC_VALUE_TYPE(pspec);
+    GValue src = G_VALUE_INIT;
+    GValue dst = G_VALUE_INIT;
+    g_value_init(&src, G_TYPE_INT);
+    g_value_set_int(&src, value);
+    g_value_init(&dst, type);
+    bool ok = true;
+    if (G_TYPE_IS_ENUM(type))
+        g_value_set_enum(&dst, value);
+    else
+        ok = g_value_type_transformable(G_TYPE_INT, type) && g_value_transform(&src, &dst);
+    if (ok && g_param_value_validate(pspec, &dst))
+    {
+        CV_LOG_ERROR(NULL, "VIDEOIO/GStreamer: value " << value << " is out of range for property '"
+                           << name << "' of '" << GST_ELEMENT_NAME(element) << "'");
+        ok = false;
+    }
+    if (ok)
+        g_object_set_property(G_OBJECT(element), name, &dst);
+    g_value_unset(&src);
+    g_value_unset(&dst);
+    return ok;
+}
+
+static void apply_encoder_properties(const GValue* item, gpointer request)
+{
+    GstEncoderRequest* req = (GstEncoderRequest*)request;
+    GstElement* element = GST_ELEMENT(g_value_get_object(item));
+    if (!GST_IS_VIDEO_ENCODER(element))
+        return;
+    req->encoders_found++;
+
+    const GstEncoderProps* props = find_gst_encoder_props(element);
+    if (!props)
+    {
+        CV_LOG_ERROR(NULL, "VIDEOIO/GStreamer: encoder '" << GST_ELEMENT_NAME(element)
+                           << "' does not support encoder properties. Bailout");
+        req->error = true;
+        return;
+    }
+
+    if (req->bitrate > 0 && req->crf < 0)
+    {
+        const int value = (req->bitrate + props->bitrate_divisor / 2) / props->bitrate_divisor;
+        if (value < 1 || !set_gst_property_if_supported(element, props->bitrate, value))
+        {
+            CV_LOG_ERROR(NULL, "VIDEOIO/GStreamer: encoder '" << GST_ELEMENT_NAME(element)
+                               << "' does not support VIDEOWRITER_PROP_BITRATE. Bailout");
+            req->error = true;
+        }
+    }
+
+    if (req->gop_size > 0)
+    {
+        if (!set_gst_property_if_supported(element, props->gop_size, req->gop_size))
+        {
+            CV_LOG_ERROR(NULL, "VIDEOIO/GStreamer: encoder '" << GST_ELEMENT_NAME(element)
+                               << "' does not support VIDEOWRITER_PROP_GOP_SIZE. Bailout");
+            req->error = true;
+        }
+    }
+
+    if (req->crf >= 0)
+    {
+        bool applied = false;
+        if (strcmp(props->factory, "x265enc") == 0)
+        {
+            const std::string option = cv::format("crf=%d", req->crf);
+            g_object_set(G_OBJECT(element), "option-string", option.c_str(), NULL);
+            applied = true;
+        }
+        else
+        {
+            if (strcmp(props->factory, "x264enc") == 0)
+            {
+                set_gst_property_if_supported(element, "pass", 5);
+                // x264enc caps constant quality mode at its 'bitrate' (2048 kbps by default), disable that cap
+                set_gst_property_if_supported(element, "vbv-buf-capacity", 0);
+            }
+            else if (strncmp(props->factory, "vp", 2) == 0)
+                set_gst_property_if_supported(element, "end-usage", 2);
+            applied = set_gst_property_if_supported(element, props->crf, req->crf);
+        }
+
+        if (!applied)
+        {
+            CV_LOG_ERROR(NULL, "VIDEOIO/GStreamer: encoder '" << GST_ELEMENT_NAME(element)
+                               << "' does not support VIDEOWRITER_PROP_CRF. Bailout");
+            req->error = true;
+        }
+    }
+
+    if (req->preset >= 0)
+    {
+        if (!set_gst_property_if_supported(element, props->preset, req->preset + 1))
+        {
+            CV_LOG_ERROR(NULL, "VIDEOIO/GStreamer: encoder '" << GST_ELEMENT_NAME(element)
+                               << "' does not support VIDEOWRITER_PROP_PRESET. Bailout");
+            req->error = true;
         }
     }
 }
@@ -367,6 +529,7 @@ private:
     gint          audioBitPerFrame;
     gint          audioSampleSize;
     std::string   audioFormat;
+    guint64       timestamp;
 
     Mat audioFrame;
     std::deque<uint8_t> bufferAudioData;
@@ -433,7 +596,8 @@ GStreamerCapture::GStreamerCapture() :
     audioSamplesPerSecond(44100),
     audioBitPerFrame(0),
     audioSampleSize(0),
-    audioFormat("S16LE")
+    audioFormat("S16LE"),
+    timestamp(0)
     , va_type(VIDEO_ACCELERATION_NONE)
     , hw_device(-1)
 {}
@@ -485,9 +649,9 @@ bool GStreamerCapture::configureStreamsProperty(const cv::VideoCaptureParameters
 {
     if (params.has(CAP_PROP_VIDEO_STREAM))
     {
-        double value = params.get<double>(CAP_PROP_VIDEO_STREAM);
+        gint value = params.get<gint>(CAP_PROP_VIDEO_STREAM);
         if (value == -1 || value == 0)
-            videoStream = static_cast<gint>(value);
+            videoStream = value;
         else
         {
             CV_LOG_ERROR(NULL, "VIDEOIO/Gstreamer: CAP_PROP_VIDEO_STREAM parameter value is invalid/unsupported: " << value);
@@ -496,9 +660,9 @@ bool GStreamerCapture::configureStreamsProperty(const cv::VideoCaptureParameters
     }
     if (params.has(CAP_PROP_AUDIO_STREAM))
     {
-        double value = params.get<double>(CAP_PROP_AUDIO_STREAM);
-        if (value == -1 || value > -1)
-            audioStream = static_cast<gint>(value);
+        gint value = params.get<gint>(CAP_PROP_AUDIO_STREAM);
+        if (value == -1 || value >= 0)
+            audioStream = value;
         else
         {
             CV_LOG_ERROR(NULL, "VIDEOIO/Gstreamer: CAP_PROP_AUDIO_STREAM parameter value is invalid/unsupported: " << value);
@@ -512,7 +676,7 @@ bool GStreamerCapture::setAudioProperties(const cv::VideoCaptureParameters& para
 {
     if (params.has(CAP_PROP_AUDIO_DATA_DEPTH))
     {
-        gint value = static_cast<gint>(params.get<double>(CAP_PROP_AUDIO_DATA_DEPTH));
+        gint value = params.get<gint>(CAP_PROP_AUDIO_DATA_DEPTH);
         if (value != CV_8S && value != CV_16S && value != CV_32S && value != CV_32F)
         {
             CV_LOG_ERROR(NULL, "VIDEOIO/Gstreamer: CAP_PROP_AUDIO_DATA_DEPTH parameter value is invalid/unsupported: " << value);
@@ -525,7 +689,7 @@ bool GStreamerCapture::setAudioProperties(const cv::VideoCaptureParameters& para
     }
     if (params.has(CAP_PROP_AUDIO_SAMPLES_PER_SECOND))
     {
-        int value = static_cast<int>(params.get<double>(CAP_PROP_AUDIO_SAMPLES_PER_SECOND));
+        int value = params.get<int>(CAP_PROP_AUDIO_SAMPLES_PER_SECOND);
         if (value < 0)
         {
             CV_LOG_ERROR(NULL, "VIDEOIO/Gstreamer: CAP_PROP_AUDIO_SAMPLES_PER_SECOND parameter can't be negative: " << value);
@@ -538,8 +702,7 @@ bool GStreamerCapture::setAudioProperties(const cv::VideoCaptureParameters& para
     }
     if (params.has(CAP_PROP_AUDIO_SYNCHRONIZE))
     {
-        int value = static_cast<uint32_t>(params.get<double>(CAP_PROP_AUDIO_SYNCHRONIZE));
-        syncLastFrame = (value != 0) ? true : false;
+        syncLastFrame = params.get<bool>(CAP_PROP_AUDIO_SYNCHRONIZE);
     }
     return true;
 }
@@ -680,6 +843,11 @@ bool GStreamerCapture::grabVideoFrame()
                 stopFlag = true;
                 emulatedFrameNumber++;
             }
+            if (usedVideoSample)
+            {
+                auto *buffer = gst_sample_get_buffer((GstSample*)usedVideoSample);
+                timestamp = GST_BUFFER_PTS(buffer);
+            }
             returnFlag = true;
         }
     }
@@ -792,6 +960,7 @@ bool GStreamerCapture::grabAudioFrame()
                 CV_LOG_ERROR(NULL, "GStreamer: Failed. Buffer is empty");
                 return false;
             }
+            timestamp = GST_BUFFER_PTS(buf);
             if (!gst_buffer_map(buf, &map_info, GST_MAP_READ))
             {
                 CV_LOG_ERROR(NULL, "GStreamer: Failed to map GStreamer buffer to system memory");
@@ -952,7 +1121,7 @@ bool GStreamerCapture::retrieveVideoFrame(int, OutputArray dst)
     // regular strides/offsets if no meta is present.
     GstVideoFrame frame = {};
 #if FULL_GST_VERSION >= VERSION_NUM(1,6,0)
-    GstMapFlags flags = static_cast<GstMapFlags>(GST_MAP_READ | GST_VIDEO_FRAME_MAP_FLAG_NO_REF);
+    GstMapFlags flags = static_cast<GstMapFlags>(+GST_MAP_READ | GST_VIDEO_FRAME_MAP_FLAG_NO_REF);
 #else
     GstMapFlags flags = static_cast<GstMapFlags>(GST_MAP_READ);
 #endif
@@ -1106,14 +1275,14 @@ bool GStreamerCapture::retrieveVideoFrame(int, OutputArray dst)
     else if (name == "video/x-bayer")
     {
         CV_CheckEQ((int)n_planes, 0, "");
-        Mat src = Mat(sz, CV_8UC1, frame.map[0].data);
+        Mat src(sz, CV_8UC1, frame.map[0].data);
         src.copyTo(dst);
         return true;
     }
     else if (name == "image/jpeg")
     {
         CV_CheckEQ((int)n_planes, 0, "");
-        Mat src = Mat(Size(frame.map[0].size, 1), CV_8UC1, frame.map[0].data);
+        Mat src(Size(frame.map[0].size, 1), CV_8UC1, frame.map[0].data);
         src.copyTo(dst);
         return true;
     }
@@ -1153,7 +1322,7 @@ bool GStreamerCapture::retrieveFrame(int index, OutputArray dst)
         }
     }
 
-    CV_LOG_ERROR(NULL, "GStreamer(retrive): unrecognized index=" << index);
+    CV_LOG_ERROR(NULL, "GStreamer(retrieve): unrecognized index=" << index);
     return false;
 }
 
@@ -1195,6 +1364,7 @@ void GStreamerCapture::startPipeline()
     if (status == GST_STATE_CHANGE_FAILURE)
     {
         handleMessage(pipeline);
+        gst_element_set_state(pipeline, GST_STATE_NULL);
         pipeline.release();
         CV_WARN("unable to start pipeline");
         return;
@@ -1317,7 +1487,7 @@ void GStreamerCapture::newPad(GstElement *, GstPad *pad, gpointer data)
 
 /*!
  * \brief Create GStreamer pipeline
- * \param filename Filename to open in case of CV_CAP_GSTREAMER_FILE
+ * \param filename Filename to open in case of CAP_GSTREAMER_FILE
  * \return boolean. Specifies if opening was successful.
  *
  * In case of camera 'index', a pipeline is constructed as follows:
@@ -1389,6 +1559,7 @@ bool GStreamerCapture::open(const String &filename_, const cv::VideoCaptureParam
     GSafePtr<char> uri;
     GSafePtr<GstBus> bus;
 
+    GSafePtr<GstElement> queue;
     GSafePtr<GstElement> uridecodebin;
     GSafePtr<GstElement> color;
     GSafePtr<GstElement> convert;
@@ -1493,6 +1664,7 @@ bool GStreamerCapture::open(const String &filename_, const cv::VideoCaptureParam
                     if (strstr(name, "opencvsink") != NULL || strstr(name, "appsink") != NULL)
                     {
                         sink.attach(GST_ELEMENT(gst_object_ref(element)));
+                        audiosink.attach(GST_ELEMENT(gst_object_ref(element)));
                     }
                     else if (strstr(name, COLOR_ELEM_NAME) != NULL)
                     {
@@ -1534,6 +1706,8 @@ bool GStreamerCapture::open(const String &filename_, const cv::VideoCaptureParam
 
         if (videoStream >= 0)
         {
+            queue.reset(gst_element_factory_make("queue", NULL));
+            CV_Assert(queue);
             sink.reset(gst_element_factory_make("appsink", NULL));
             CV_Assert(sink);
             // videoconvert (in 0.10: ffmpegcolorspace, in 1.x autovideoconvert)
@@ -1541,7 +1715,7 @@ bool GStreamerCapture::open(const String &filename_, const cv::VideoCaptureParam
             color.reset(gst_element_factory_make(COLOR_ELEM, NULL));
             CV_Assert(color);
 
-            gst_bin_add_many(GST_BIN(pipeline.get()), uridecodebin.get(), color.get(), sink.get(), NULL);
+            gst_bin_add_many(GST_BIN(pipeline.get()), queue.get(), uridecodebin.get(), color.get(), sink.get(), NULL);
 
             if (element_from_uri)
             {
@@ -1566,6 +1740,8 @@ bool GStreamerCapture::open(const String &filename_, const cv::VideoCaptureParam
         }
         if (audioStream >= 0)
         {
+            queue.reset(gst_element_factory_make("queue", NULL));
+            CV_Assert(queue);
             convert.reset(gst_element_factory_make("audioconvert", NULL));
             resample.reset(gst_element_factory_make("audioresample", NULL));
             audiosink.reset(gst_element_factory_make("appsink", NULL));
@@ -1573,7 +1749,7 @@ bool GStreamerCapture::open(const String &filename_, const cv::VideoCaptureParam
             CV_Assert(resample);
             CV_Assert(audiosink);
 
-            gst_bin_add_many (GST_BIN (pipeline.get()), uridecodebin.get(), convert.get(), resample.get(), audiosink.get(), NULL);
+            gst_bin_add_many (GST_BIN (pipeline.get()), queue.get(), uridecodebin.get(), convert.get(), resample.get(), audiosink.get(), NULL);
             if (!gst_element_link_many (convert.get(), resample.get(), audiosink.get(), NULL))
             {
                 CV_WARN("GStreamer(audio): cannot link convert -> resample -> sink");
@@ -1603,7 +1779,7 @@ bool GStreamerCapture::open(const String &filename_, const cv::VideoCaptureParam
     {
         //do not emit signals: all calls will be synchronous and blocking
         gst_app_sink_set_emit_signals (GST_APP_SINK(sink.get()), FALSE);
-        caps.attach(gst_caps_from_string("video/x-raw, format=(string){BGR, GRAY8}; video/x-bayer,format=(string){rggb,bggr,grbg,gbrg}; image/jpeg"));
+        caps.attach(gst_caps_from_string("video/x-raw, format=(string){BGR}; video/x-raw, format=(string){BGRx, BGRA}; video/x-bayer,format=(string){rggb,bggr,grbg,gbrg}; video/x-raw, format=(string){GRAY8}; image/jpeg"));
     }
     if (audioStream >= 0)
     {
@@ -1646,14 +1822,17 @@ bool GStreamerCapture::open(const String &filename_, const cv::VideoCaptureParam
     }
     if (manualpipeline)
     {
-        GSafePtr<GstCaps> peer_caps;
-        GSafePtr<GstPad> sink_pad;
-        sink_pad.attach(gst_element_get_static_pad(sink, "sink"));
-        peer_caps.attach(gst_pad_peer_query_caps(sink_pad, NULL));
-        if (!gst_caps_can_intersect(caps, peer_caps))
+        if (videoStream >= 0)
         {
-            caps.attach(gst_caps_from_string("video/x-raw, format=(string){UYVY,YUY2,YVYU,NV12,NV21,YV12,I420,BGRA,RGBA,BGRx,RGBx,GRAY16_LE,GRAY16_BE}"));
-            CV_Assert(caps);
+            GSafePtr<GstCaps> peer_caps;
+            GSafePtr<GstPad> sink_pad;
+            sink_pad.attach(gst_element_get_static_pad(sink, "sink"));
+            peer_caps.attach(gst_pad_peer_query_caps(sink_pad, NULL));
+            if (!gst_caps_can_intersect(caps, peer_caps))
+            {
+                caps.attach(gst_caps_from_string("video/x-raw, format=(string){UYVY,YUY2,YVYU,NV12,NV21,YV12,I420,BGRA,RGBA,BGRx,RGBx,GRAY16_LE,GRAY16_BE}"));
+                CV_Assert(caps);
+            }
         }
     }
     if (videoStream >= 0)
@@ -1661,6 +1840,7 @@ bool GStreamerCapture::open(const String &filename_, const cv::VideoCaptureParam
         gst_app_sink_set_caps(GST_APP_SINK(sink.get()), caps);
         caps.release();
     }
+
     {
         GST_DEBUG_BIN_TO_DOT_FILE(GST_BIN(pipeline.get()), GST_DEBUG_GRAPH_SHOW_ALL, "pipeline-init");
 
@@ -1675,6 +1855,7 @@ bool GStreamerCapture::open(const String &filename_, const cv::VideoCaptureParam
         {
             GST_DEBUG_BIN_TO_DOT_FILE(GST_BIN(pipeline.get()), GST_DEBUG_GRAPH_SHOW_ALL, "pipeline-error");
             handleMessage(pipeline);
+            gst_element_set_state(pipeline, GST_STATE_NULL);
             pipeline.release();
             CV_WARN("unable to start pipeline");
             return false;
@@ -1688,18 +1869,6 @@ bool GStreamerCapture::open(const String &filename_, const cv::VideoCaptureParam
             GSafePtr<GstCaps> buffer_caps;
             buffer_caps.attach(gst_pad_get_current_caps(pad));
 
-            GstFormat format;
-
-            format = GST_FORMAT_DEFAULT;
-            if(!gst_element_query_duration(sink, format, &duration))
-            {
-                handleMessage(pipeline);
-                CV_WARN("unable to query duration of stream");
-                duration = -1;
-            }
-
-            handleMessage(pipeline);
-
             const GstStructure *structure = gst_caps_get_structure(buffer_caps, 0);  // no lifetime transfer
             if (!gst_structure_get_int (structure, "width", &width) ||
                 !gst_structure_get_int (structure, "height", &height))
@@ -1708,12 +1877,54 @@ bool GStreamerCapture::open(const String &filename_, const cv::VideoCaptureParam
             }
 
             gint num = 0, denom=1;
+            bool fps_query_success = true;
+
             if (!gst_structure_get_fraction(structure, "framerate", &num, &denom))
             {
                 CV_WARN("cannot query video fps");
+                fps_query_success = false;
             }
 
             fps = (double)num/(double)denom;
+
+            // If num == 0 and denom == 1 -> variable frame rate video.
+            if (fps_query_success && !(num == 0 && denom == 1))
+            {
+                GSafePtr<GstQuery> query;
+                query.attach(gst_query_new_duration(GST_FORMAT_DEFAULT));
+
+                gboolean res = gst_element_query(pipeline.get(), query);
+
+                if (res)
+                {
+                    gst_query_parse_duration(query, NULL, &duration);
+                }
+                else if (fps != 0)
+                {
+                    GSafePtr<GstQuery> query2;
+                    query2.attach(gst_query_new_duration(GST_FORMAT_TIME));
+                    gboolean res2 = gst_element_query(pipeline.get(), query2);
+
+                    if (res2)
+                    {
+                        gst_query_parse_duration(query2, NULL, &duration);
+                        duration = static_cast<gint64>((float)duration / GST_SECOND * fps);
+                        CV_WARN("frame count is estimated by duration and fps");
+                    }
+                    else
+                    {
+                        CV_WARN("unable to query duration of stream");
+                        duration = -1;
+                    }
+                }
+                else
+                {
+                    CV_WARN("unable to query frame count of stream and fps are not available to estimate it");
+                    duration = -1;
+                }
+            }
+
+            handleMessage(pipeline);
 
             {
                 GstFormat format_;
@@ -1808,62 +2019,49 @@ double GStreamerCapture::getProperty(int propId) const
 
     if(!pipeline) {
         CV_WARN("GStreamer: no pipeline");
-        return 0;
+        return CAP_PROP_UNKNOWN;
     }
 
     switch(propId)
     {
-    case CV_CAP_PROP_POS_MSEC:
-        CV_LOG_ONCE_WARNING(NULL, "OpenCV | GStreamer: CAP_PROP_POS_MSEC property result may be unrealiable: "
-                                  "https://github.com/opencv/opencv/issues/19025");
-        if (audioStream != -1)
-        {
-            return usedVideoSampleTimeNS * 1e-6;
-        }
-        format = GST_FORMAT_TIME;
-        status = gst_element_query_position(sink.get(), CV_GST_FORMAT(format), &value);
-        if(!status) {
-            handleMessage(pipeline);
-            CV_WARN("GStreamer: unable to query position of stream");
-            return 0;
-        }
-        return value * 1e-6; // nano seconds to milli seconds
-    case CV_CAP_PROP_POS_FRAMES:
+    case CAP_PROP_POS_MSEC:
+        return double(timestamp) / GST_MSECOND;
+    case CAP_PROP_POS_FRAMES:
         if (!isPosFramesSupported)
         {
             if (isPosFramesEmulated)
                 return emulatedFrameNumber;
-            return 0; // TODO getProperty() "unsupported" value should be changed
+            return CAP_PROP_UNKNOWN;
         }
         format = GST_FORMAT_DEFAULT;
         status = gst_element_query_position(sink.get(), CV_GST_FORMAT(format), &value);
         if(!status) {
             handleMessage(pipeline);
             CV_WARN("GStreamer: unable to query position of stream");
-            return 0;
+            return CAP_PROP_UNKNOWN;
         }
         return value;
-    case CV_CAP_PROP_POS_AVI_RATIO:
+    case CAP_PROP_POS_AVI_RATIO:
         format = GST_FORMAT_PERCENT;
         status = gst_element_query_position(sink.get(), CV_GST_FORMAT(format), &value);
         if(!status) {
             handleMessage(pipeline);
             CV_WARN("GStreamer: unable to query position of stream");
-            return 0;
+            return CAP_PROP_UNKNOWN;
         }
         return ((double) value) / GST_FORMAT_PERCENT_MAX;
-    case CV_CAP_PROP_FRAME_WIDTH:
+    case CAP_PROP_FRAME_WIDTH:
         return width;
-    case CV_CAP_PROP_FRAME_HEIGHT:
+    case CAP_PROP_FRAME_HEIGHT:
         return height;
-    case CV_CAP_PROP_FPS:
+    case CAP_PROP_FPS:
         return fps;
-    case CV_CAP_PROP_FRAME_COUNT:
-        return duration;
-    case CV_CAP_PROP_BRIGHTNESS:
-    case CV_CAP_PROP_CONTRAST:
-    case CV_CAP_PROP_SATURATION:
-    case CV_CAP_PROP_HUE:
+    case CAP_PROP_FRAME_COUNT:
+        return (double)duration;
+    case CAP_PROP_BRIGHTNESS:
+    case CAP_PROP_CONTRAST:
+    case CAP_PROP_SATURATION:
+    case CAP_PROP_HUE:
         if (v4l2src)
         {
             std::string propName = get_gst_propname(propId);
@@ -1879,11 +2077,11 @@ double GStreamerCapture::getProperty(int propId) const
         return static_cast<double>(va_type);
     case CAP_PROP_HW_DEVICE:
         return static_cast<double>(hw_device);
-    case CV_CAP_GSTREAMER_QUEUE_LENGTH:
+    case CAP_PROP_GSTREAMER_QUEUE_LENGTH:
         if(!sink)
         {
             CV_WARN("there is no sink yet");
-            return 0;
+            return CAP_PROP_UNKNOWN;
         }
         return gst_app_sink_get_max_buffers(GST_APP_SINK(sink.get()));
     case CAP_PROP_AUDIO_TOTAL_CHANNELS:
@@ -1896,26 +2094,26 @@ double GStreamerCapture::getProperty(int propId) const
         return audioBaseIndex;
     case CAP_PROP_AUDIO_TOTAL_STREAMS:
         CV_LOG_ONCE_WARNING(NULL, "OpenCV | GStreamer: CAP_PROP_AUDIO_TOTAL_STREAMS property is not supported");
-        return 0;
+        return CAP_PROP_UNKNOWN;
     case CAP_PROP_AUDIO_POS:
         return audioSamplePosInSamples;
     case CAP_PROP_AUDIO_SHIFT_NSEC:
         CV_LOG_ONCE_WARNING(NULL, "OpenCV | GStreamer: CAP_PROP_AUDIO_SHIFT_NSEC property is not supported");
-        return 0;
+        return CAP_PROP_UNKNOWN;
     case CAP_PROP_OPEN_TIMEOUT_MSEC:
         return GST_TIME_AS_MSECONDS(openTimeout);
     case CAP_PROP_READ_TIMEOUT_MSEC:
 #if FULL_GST_VERSION >= VERSION_NUM(1,10,0)
         return GST_TIME_AS_MSECONDS(readTimeout);
 #else
-        return 0;
+        return CAP_PROP_UNKNOWN;
 #endif
     default:
         CV_WARN("unhandled property: " << propId);
         break;
     }
 
-    return 0;
+    return CAP_PROP_UNKNOWN;
 }
 
 /*!
@@ -1936,13 +2134,15 @@ bool GStreamerCapture::setProperty(int propId, double value)
         return false;
     }
 
-    bool wasPlaying = this->isPipelinePlaying();
-    if (wasPlaying)
+    bool needRestart = this->isPipelinePlaying() && (propId == CAP_PROP_FRAME_WIDTH || propId == CAP_PROP_FRAME_HEIGHT || propId == CAP_PROP_FPS);
+    if (needRestart) {
         this->stopPipeline();
+    }
 
     switch(propId)
     {
-    case CV_CAP_PROP_POS_MSEC:
+    case CAP_PROP_POS_MSEC:
+    {
         if(!gst_element_seek_simple(GST_ELEMENT(pipeline.get()), GST_FORMAT_TIME,
                                     flags, (gint64) (value * GST_MSECOND))) {
             handleMessage(pipeline);
@@ -1950,6 +2150,9 @@ bool GStreamerCapture::setProperty(int propId, double value)
         }
         else
         {
+            // Optimistically caching the target timestamp before reading the first frame from the new position since
+            // the timestamp in GStreamer can be reliable extracted from the read frames.
+            timestamp = (gint64)value;
             if (isPosFramesEmulated)
             {
                 if (value == 0)
@@ -1963,8 +2166,9 @@ bool GStreamerCapture::setProperty(int propId, double value)
                 }
             }
         }
-        break;
-    case CV_CAP_PROP_POS_FRAMES:
+        return true;
+    }
+    case CAP_PROP_POS_FRAMES:
     {
         if (!isPosFramesSupported)
         {
@@ -1977,24 +2181,34 @@ bool GStreamerCapture::setProperty(int propId, double value)
                     return true;
                 }
             }
-            return false;
             CV_WARN("unable to seek");
+            return false;
         }
+        // Certain mov and mp4 files seek incorrectly if the pipeline is not stopped before.
+        if (this->isPipelinePlaying()) {
+            this->stopPipeline();
+        }
+
         if(!gst_element_seek_simple(GST_ELEMENT(pipeline.get()), GST_FORMAT_DEFAULT,
                                     flags, (gint64) value)) {
             handleMessage(pipeline);
             CV_WARN("GStreamer: unable to seek");
-            break;
+            return false;
         }
         // wait for status update
         gst_element_get_state(pipeline, NULL, NULL, GST_CLOCK_TIME_NONE);
         return true;
     }
-    case CV_CAP_PROP_POS_AVI_RATIO:
+    case CAP_PROP_POS_AVI_RATIO:
+    {
+        // https://stackoverflow.com/questions/31290315
+        // GStreamer docs: GST_FORMAT_PERCENT (5) – percentage of stream (few, if any, elements implement this as of May 2009)
+        CV_WARN("GStreamer: seeking by file percent are not supported by most GStreamer elements");
         if(!gst_element_seek_simple(GST_ELEMENT(pipeline.get()), GST_FORMAT_PERCENT,
                                     flags, (gint64) (value * GST_FORMAT_PERCENT_MAX))) {
             handleMessage(pipeline);
             CV_WARN("GStreamer: unable to seek");
+            return false;
         }
         else
         {
@@ -2011,20 +2225,21 @@ bool GStreamerCapture::setProperty(int propId, double value)
                 }
             }
         }
-        break;
-    case CV_CAP_PROP_FRAME_WIDTH:
+        return true;
+    }
+    case CAP_PROP_FRAME_WIDTH:
         if(value > 0)
             setFilter("width", G_TYPE_INT, (int) value, 0);
         else
             removeFilter("width");
         break;
-    case CV_CAP_PROP_FRAME_HEIGHT:
+    case CAP_PROP_FRAME_HEIGHT:
         if(value > 0)
             setFilter("height", G_TYPE_INT, (int) value, 0);
         else
             removeFilter("height");
         break;
-    case CV_CAP_PROP_FPS:
+    case CAP_PROP_FPS:
         if(value > 0) {
             int num = 0, denom = 1;
             toFraction(value, num, denom);
@@ -2032,10 +2247,10 @@ bool GStreamerCapture::setProperty(int propId, double value)
         } else
             removeFilter("framerate");
         break;
-    case CV_CAP_PROP_BRIGHTNESS:
-    case CV_CAP_PROP_CONTRAST:
-    case CV_CAP_PROP_SATURATION:
-    case CV_CAP_PROP_HUE:
+    case CAP_PROP_BRIGHTNESS:
+    case CAP_PROP_CONTRAST:
+    case CAP_PROP_SATURATION:
+    case CAP_PROP_HUE:
         if (v4l2src)
         {
             std::string propName = get_gst_propname(propId);
@@ -2047,14 +2262,14 @@ bool GStreamerCapture::setProperty(int propId, double value)
             }
         }
         return false;
-    case CV_CAP_PROP_GAIN:
-    case CV_CAP_PROP_CONVERT_RGB:
+    case CAP_PROP_GAIN:
+    case CAP_PROP_CONVERT_RGB:
         break;
     case cv::CAP_PROP_HW_ACCELERATION:
         return false; // open-only
     case cv::CAP_PROP_HW_DEVICE:
         return false; // open-only
-    case CV_CAP_GSTREAMER_QUEUE_LENGTH:
+    case CAP_PROP_GSTREAMER_QUEUE_LENGTH:
     {
         if(!sink)
         {
@@ -2099,8 +2314,9 @@ bool GStreamerCapture::setProperty(int propId, double value)
         CV_WARN("GStreamer: unhandled property");
     }
 
-    if (wasPlaying)
+    if (needRestart) {
         this->startPipeline();
+    }
 
     return false;
 }
@@ -2128,13 +2344,15 @@ Ptr<IVideoCapture> createGStreamerCapture_cam(int index, const cv::VideoCaptureP
  * \brief The CvVideoWriter_GStreamer class
  * Use GStreamer to write video
  */
-class CvVideoWriter_GStreamer : public CvVideoWriter
+class CvVideoWriter_GStreamer : public IVideoWriter
 {
 public:
     CvVideoWriter_GStreamer()
         : ipl_depth(CV_8U)
         , input_pix_fmt(0), num_frames(0), framerate(0)
         , va_type(VIDEO_ACCELERATION_NONE), hw_device(0)
+        , enc_bitrate(0), enc_crf(-1), enc_preset(-1), enc_gop_size(0)
+        , enc_prop_error(false)
     {
     }
     virtual ~CvVideoWriter_GStreamer() CV_OVERRIDE
@@ -2158,11 +2376,12 @@ public:
     bool open(const std::string &filename, int fourcc,
               double fps, const Size &frameSize, const VideoWriterParameters& params );
     void close();
-    bool writeFrame( const IplImage* image ) CV_OVERRIDE;
+    bool write(InputArray) CV_OVERRIDE;
 
     int getIplDepth() const { return ipl_depth; }
 
-    virtual double getProperty(int) const CV_OVERRIDE;
+    double getProperty(int) const CV_OVERRIDE;
+    bool isOpened() const CV_OVERRIDE { return pipeline && source; }
 
 protected:
     const char* filenameToMimetype(const char* filename);
@@ -2175,6 +2394,12 @@ protected:
 
     VideoAccelerationType va_type;
     int hw_device;
+
+    int enc_bitrate;
+    int enc_crf;
+    int enc_preset;
+    int enc_gop_size;
+    bool enc_prop_error;
 
     void close_();
 };
@@ -2346,6 +2571,25 @@ bool CvVideoWriter_GStreamer::open( const std::string &filename, int fourcc,
         }
     }
 
+    enc_bitrate = params.get<int>(VIDEOWRITER_PROP_BITRATE, 0);
+    enc_crf = params.get<int>(VIDEOWRITER_PROP_CRF, -1);
+    enc_preset = params.get<int>(VIDEOWRITER_PROP_PRESET, -1);
+    enc_gop_size = params.get<int>(VIDEOWRITER_PROP_GOP_SIZE, 0);
+    const unsigned int colorspace_fourcc = (unsigned int)params.get<int>(VIDEOWRITER_PROP_COLOR_SPACE, 0);
+
+    if (enc_preset < -1 || enc_preset > VIDEOWRITER_PRESET_PLACEBO)
+    {
+        CV_LOG_ERROR(NULL, "VIDEOIO/GStreamer: invalid VIDEOWRITER_PROP_PRESET value "
+                           << enc_preset << ". Bailout");
+        return false;
+    }
+    if (enc_crf < -1)
+    {
+        CV_LOG_ERROR(NULL, "VIDEOIO/GStreamer: invalid VIDEOWRITER_PROP_CRF value "
+                           << enc_crf << ". Bailout");
+        return false;
+    }
+
     if (params.warnUnusedParameters())
     {
         CV_LOG_ERROR(NULL, "VIDEOIO/GStreamer: unsupported parameters in VideoWriter, see logger INFO channel for details");
@@ -2458,25 +2702,47 @@ bool CvVideoWriter_GStreamer::open( const std::string &filename, int fourcc,
             CV_WARN("OpenCV backend does not support this file type (extension): " << filename);
             return false;
         }
-
-        //create pipeline elements
         encodebin.reset(gst_element_factory_make("encodebin", NULL));
-
+        if (!encodebin)
+        {
+            CV_WARN("GStreamer: cannot create encodebin element");
+            return false;
+        }
         GSafePtr<GstCaps> containercaps;
         GSafePtr<GstEncodingContainerProfile> containerprofile;
         GSafePtr<GstEncodingVideoProfile> videoprofile;
 
         containercaps.attach(gst_caps_from_string(mime));
-
-        //create encodebin profile
         containerprofile.attach(gst_encoding_container_profile_new("container", "container", containercaps.get(), NULL));
-        videoprofile.reset(gst_encoding_video_profile_new(videocaps.get(), NULL, NULL, 1));
-        gst_encoding_container_profile_add_profile(containerprofile.get(), (GstEncodingProfile*)videoprofile.get());
-
+        GSafePtr<GstCaps> prof_caps;
+        GstCaps* restriction = NULL;
+        if (colorspace_fourcc != 0)
+        {
+            const char* colorspace = gst_video_format_to_string(gst_video_format_from_fourcc(colorspace_fourcc));
+            std::string caps_str = std::string("video/x-raw, format=") + std::string(colorspace);
+            prof_caps.attach(gst_caps_from_string(caps_str.c_str()));
+            restriction = prof_caps.get();
+        }
+        videoprofile.attach(gst_encoding_video_profile_new(videocaps.get(), NULL, restriction, 1));
+        // Transfer ownership to the container profile
+        gst_encoding_container_profile_add_profile(
+            containerprofile.get(),
+            (GstEncodingProfile*)videoprofile.detach()
+        );
         g_object_set(G_OBJECT(encodebin.get()), "profile", containerprofile.get(), NULL);
 
         source.reset(gst_element_factory_make("appsrc", NULL));
+        if (!source)
+        {
+            CV_WARN("GStreamer: cannot create appsrc element");
+            return false;
+        }
         file.reset(gst_element_factory_make("filesink", NULL));
+        if (!file)
+        {
+            CV_WARN("GStreamer: cannot create filesink element");
+            return false;
+        }
         g_object_set(G_OBJECT(file.get()), "location", (const char*)filename.c_str(), NULL);
     }
 
@@ -2486,7 +2752,7 @@ bool CvVideoWriter_GStreamer::open( const std::string &filename, int fourcc,
     if (fourcc == CV_FOURCC('M','J','P','G') && frameSize.height == 1)
     {
         CV_Assert(depth == CV_8U);
-        ipl_depth = IPL_DEPTH_8U;
+        ipl_depth = CV_8U;
         input_pix_fmt = GST_VIDEO_FORMAT_ENCODED;
         caps.attach(gst_caps_new_simple("image/jpeg",
                                         "framerate", GST_TYPE_FRACTION, int(fps_num), int(fps_denom),
@@ -2496,7 +2762,7 @@ bool CvVideoWriter_GStreamer::open( const std::string &filename, int fourcc,
     else if (is_color)
     {
         CV_Assert(depth == CV_8U);
-        ipl_depth = IPL_DEPTH_8U;
+        ipl_depth = CV_8U;
         input_pix_fmt = GST_VIDEO_FORMAT_BGR;
         bufsize = frameSize.width * frameSize.height * 3;
 
@@ -2512,7 +2778,7 @@ bool CvVideoWriter_GStreamer::open( const std::string &filename, int fourcc,
     }
     else if (!is_color && depth == CV_8U)
     {
-        ipl_depth = IPL_DEPTH_8U;
+        ipl_depth = CV_8U;
         input_pix_fmt = GST_VIDEO_FORMAT_GRAY8;
         bufsize = frameSize.width * frameSize.height;
 
@@ -2526,7 +2792,7 @@ bool CvVideoWriter_GStreamer::open( const std::string &filename, int fourcc,
     }
     else if (!is_color && depth == CV_16U)
     {
-        ipl_depth = IPL_DEPTH_16U;
+        ipl_depth = CV_16U;
         input_pix_fmt = GST_VIDEO_FORMAT_GRAY16_LE;
         bufsize = frameSize.width * frameSize.height * 2;
 
@@ -2568,11 +2834,50 @@ bool CvVideoWriter_GStreamer::open( const std::string &filename, int fourcc,
 
     GST_DEBUG_BIN_TO_DOT_FILE(GST_BIN(pipeline.get()), GST_DEBUG_GRAPH_SHOW_ALL, "write-pipeline");
 
+    if (enc_bitrate > 0 || enc_crf >= 0 || enc_preset >= 0 || enc_gop_size > 0)
+    {
+        stateret = gst_element_set_state(GST_ELEMENT(pipeline.get()), GST_STATE_READY);
+        if (stateret == GST_STATE_CHANGE_FAILURE)
+        {
+            handleMessage(pipeline);
+            CV_WARN("GStreamer: cannot put pipeline to ready");
+            pipeline.release();
+            return false;
+        }
+
+        GstEncoderRequest request;
+        request.bitrate = enc_bitrate;
+        request.crf = enc_crf;
+        request.preset = enc_preset;
+        request.gop_size = enc_gop_size;
+        request.encoders_found = 0;
+        request.error = false;
+
+        GstIterator *iter = gst_bin_iterate_recurse(GST_BIN(pipeline.get()));
+        gst_iterator_foreach(iter, apply_encoder_properties, (gpointer)&request);
+        gst_iterator_free(iter);
+
+        if (request.encoders_found == 0)
+        {
+            CV_LOG_ERROR(NULL, "VIDEOIO/GStreamer: encoder properties requested but the pipeline has no video encoder. Bailout");
+            request.error = true;
+        }
+
+        enc_prop_error = request.error;
+        if (enc_prop_error)
+        {
+            gst_element_set_state(GST_ELEMENT(pipeline.get()), GST_STATE_NULL);
+            handleMessage(pipeline);
+            pipeline.release();
+            return false;
+        }
+    }
+
     stateret = gst_element_set_state(GST_ELEMENT(pipeline.get()), GST_STATE_PLAYING);
     if (stateret == GST_STATE_CHANGE_FAILURE)
     {
         handleMessage(pipeline);
-        CV_WARN("GStreamer: cannot put pipeline to play\n");
+        CV_WARN("GStreamer: cannot put pipeline to play");
         pipeline.release();
         return false;
     }
@@ -2611,65 +2916,67 @@ bool CvVideoWriter_GStreamer::open( const std::string &filename, int fourcc,
 /*!
  * \brief CvVideoWriter_GStreamer::writeFrame
  * \param image
- * \return
+ * \return true on success, false on failure (rejected frame format or
+ * a non-OK GstFlowReturn from the appsrc push).
  * Pushes the given frame on the pipeline.
  * The timestamp for the buffer is generated from the framerate set in open
  * and ensures a smooth video
  */
-bool CvVideoWriter_GStreamer::writeFrame( const IplImage * image )
+bool CvVideoWriter_GStreamer::write(InputArray image)
 {
     GstClockTime duration, timestamp;
     GstFlowReturn ret;
-    int size;
 
     handleMessage(pipeline);
 
     if (input_pix_fmt == GST_VIDEO_FORMAT_ENCODED) {
-        if (image->nChannels != 1 || image->depth != IPL_DEPTH_8U || image->height != 1) {
-            CV_WARN("cvWriteFrame() needs images with depth = IPL_DEPTH_8U, nChannels = 1 and height = 1.");
+        if (image.type() != CV_8UC1 || image.size().height != 1) {
+            CV_WARN("write frame skipped - expected CV_8UC1, height==1");
             return false;
         }
     }
     else
     if(input_pix_fmt == GST_VIDEO_FORMAT_BGR) {
-        if (image->nChannels != 3 || image->depth != IPL_DEPTH_8U) {
-            CV_WARN("cvWriteFrame() needs images with depth = IPL_DEPTH_8U and nChannels = 3.");
+        if (image.type() != CV_8UC3) {
+            CV_WARN("write frame skipped - expected CV_8UC3");
             return false;
         }
     }
     else if (input_pix_fmt == GST_VIDEO_FORMAT_GRAY8) {
-        if (image->nChannels != 1 || image->depth != IPL_DEPTH_8U) {
-            CV_WARN("cvWriteFrame() needs images with depth = IPL_DEPTH_8U and nChannels = 1.");
+        if (image.type() != CV_8UC1) {
+            CV_WARN("write frame skipped - expected CV_8UC1");
             return false;
         }
     }
     else if (input_pix_fmt == GST_VIDEO_FORMAT_GRAY16_LE) {
-        if (image->nChannels != 1 || image->depth != IPL_DEPTH_16U) {
-            CV_WARN("cvWriteFrame() needs images with depth = IPL_DEPTH_16U and nChannels = 1.");
+        if (image.type() != CV_16UC1) {
+            CV_WARN("write frame skipped - expected CV_16UC1");
             return false;
         }
     }
     else {
-        CV_WARN("cvWriteFrame() needs BGR or grayscale images\n");
+        CV_WARN("write frame skipped - unsupported format");
         return false;
     }
 
-    size = image->imageSize;
-    duration = ((double)1/framerate) * GST_SECOND;
-    timestamp = num_frames * duration;
+    Mat imageMat = image.getMat();
+    const size_t buf_size = imageMat.total() * imageMat.elemSize();
+    duration = gst_util_uint64_scale_int(GST_SECOND, 1, framerate);
+    timestamp = gst_util_uint64_scale_int(num_frames, GST_SECOND, framerate);
 
     //gst_app_src_push_buffer takes ownership of the buffer, so we need to supply it a copy
-    GstBuffer *buffer = gst_buffer_new_allocate(NULL, size, NULL);
+    GstBuffer *buffer = gst_buffer_new_allocate(NULL, buf_size, NULL);
     GstMapInfo info;
-    gst_buffer_map(buffer, &info, (GstMapFlags)GST_MAP_READ);
-    memcpy(info.data, (guint8*)image->imageData, size);
-    gst_buffer_unmap(buffer, &info);
+    if (gst_buffer_map(buffer, &info, (GstMapFlags)GST_MAP_WRITE)) {
+        memcpy(info.data, (guint8*)imageMat.data, buf_size);
+        gst_buffer_unmap(buffer, &info);
+    }
     GST_BUFFER_DURATION(buffer) = duration;
     GST_BUFFER_PTS(buffer) = timestamp;
     GST_BUFFER_DTS(buffer) = timestamp;
     //set the current number in the frame
     GST_BUFFER_OFFSET(buffer) = num_frames;
-
+    GST_BUFFER_OFFSET_END(buffer) = num_frames + 1;
     ret = gst_app_src_push_buffer(GST_APP_SRC(source.get()), buffer);
     if (ret != GST_FLOW_OK)
     {
@@ -2680,7 +2987,6 @@ bool CvVideoWriter_GStreamer::writeFrame( const IplImage * image )
     //GST_DEBUG_BIN_TO_DOT_FILE(GST_BIN(pipeline), GST_DEBUG_GRAPH_SHOW_ALL, "pipeline");
 
     ++num_frames;
-
     return true;
 }
 
@@ -2695,24 +3001,23 @@ double CvVideoWriter_GStreamer::getProperty(int propId) const
     {
         return static_cast<double>(hw_device);
     }
-    return 0;
+    else if (propId == VIDEOWRITER_PROP_BITRATE)
+        return static_cast<double>(enc_bitrate);
+    else if (propId == VIDEOWRITER_PROP_CRF)
+        return static_cast<double>(enc_crf);
+    else if (propId == VIDEOWRITER_PROP_PRESET)
+        return static_cast<double>(enc_preset);
+    else if (propId == VIDEOWRITER_PROP_GOP_SIZE)
+        return static_cast<double>(enc_gop_size);
+    return VIDEOWRITER_PROP_UNKNOWN;
 }
 
 Ptr<IVideoWriter> create_GStreamer_writer(const std::string& filename, int fourcc, double fps,
                                           const cv::Size& frameSize, const VideoWriterParameters& params)
 {
-    CvVideoWriter_GStreamer* wrt = new CvVideoWriter_GStreamer;
-    try
-    {
-        if (wrt->open(filename, fourcc, fps, frameSize, params))
-            return makePtr<LegacyWriter>(wrt);
-        delete wrt;
-    }
-    catch (...)
-    {
-        delete wrt;
-        throw;
-    }
+    Ptr<CvVideoWriter_GStreamer> ret = makePtr<CvVideoWriter_GStreamer>();
+    if (ret->open(filename, fourcc, fps, frameSize, params))
+        return ret;
     return 0;
 }
 
@@ -2766,7 +3071,8 @@ void handleMessage(GstElement * pipeline)
 
         if (gst_is_missing_plugin_message(msg))
         {
-            CV_WARN("your GStreamer installation is missing a required plugin");
+            CV_WARN("your GStreamer installation is missing a required plugin: " <<
+                    gst_missing_plugin_message_get_description(msg));
         }
         else
         {
@@ -2825,8 +3131,6 @@ CvResult CV_API_CALL cv_capture_open_with_params(
     if (!handle)
         return CV_ERROR_FAIL;
     *handle = NULL;
-    if (!filename)
-        return CV_ERROR_FAIL;
     GStreamerCapture *cap = 0;
     try
     {
@@ -2977,7 +3281,7 @@ CvResult CV_API_CALL cv_writer_open_with_params(
     CvVideoWriter_GStreamer* wrt = 0;
     try
     {
-        CvSize sz = { width, height };
+        cv::Size sz { width, height };
         VideoWriterParameters parameters(params, n_params);
         wrt = new CvVideoWriter_GStreamer();
         if (wrt && wrt->open(filename, fourcc, fps, sz, parameters))
@@ -3051,11 +3355,11 @@ CvResult CV_API_CALL cv_writer_write(CvPluginWriter handle, const unsigned char 
     try
     {
         CvVideoWriter_GStreamer* instance = (CvVideoWriter_GStreamer*)handle;
-        CvSize sz = { width, height };
-        IplImage img;
-        cvInitImageHeader(&img, sz, instance->getIplDepth(), cn);
-        cvSetData(&img, const_cast<unsigned char*>(data), step);
-        return instance->writeFrame(&img) ? CV_ERROR_OK : CV_ERROR_FAIL;
+        const cv::Size sz = { width, height };
+        const int image_type = CV_MAKE_TYPE(instance->getIplDepth(), cn);
+        cv::Mat img(sz, image_type, (void*)data, step);
+        instance->write(img);
+        return CV_ERROR_OK;
     }
     catch (const std::exception& e)
     {

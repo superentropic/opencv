@@ -13,6 +13,7 @@ import numpy as np
 import cv2 as cv
 
 # Drawing Lines
+# [lines]
 def lines():
     for i in range(NUMBER*2):
         pt1, pt2 = [], []
@@ -30,6 +31,7 @@ def lines():
         cv.imshow(wndname, image)
         if cv.waitKey(DELAY)>=0:
             return
+# [lines]
 
 # Drawing Rectangle
 def rectangle():
@@ -58,7 +60,7 @@ def ellipse():
     for i in range(NUMBER*2):
         center = []
         center.append(np.random.randint(x1, x2))
-        center.append(np.random.randint(x1, x2))
+        center.append(np.random.randint(y1, y2))
         axes = []
         axes.append(np.random.randint(0, 200))
         axes.append(np.random.randint(0, 200))
@@ -136,7 +138,7 @@ def circles():
     for i in range(NUMBER):
         center = []
         center.append(np.random.randint(x1, x2))
-        center.append(np.random.randint(x1, x2))
+        center.append(np.random.randint(y1, y2))
         color = "%06x" % np.random.randint(0, 0xFFFFFF)
         color = tuple(int(color[i:i+2], 16) for i in (0, 2 ,4))
         cv.circle(image, tuple(center), np.random.randint(0, 300), color, np.random.randint(-1, 9), lineType)
@@ -145,28 +147,32 @@ def circles():
             return
 
 # Draws a text string
+# [random_text]
 def string():
     for i in range(NUMBER):
         org = []
         org.append(np.random.randint(x1, x2))
-        org.append(np.random.randint(x1, x2))
+        org.append(np.random.randint(y1, y2))
         color = "%06x" % np.random.randint(0, 0xFFFFFF)
         color = tuple(int(color[i:i+2], 16) for i in (0, 2 ,4))
         cv.putText(image, "Testing text rendering", tuple(org), np.random.randint(0, 8), np.random.randint(0, 100)*0.05+0.1, color, np.random.randint(1, 10), lineType)
         cv.imshow(wndname, image)
         if cv.waitKey(DELAY) >= 0:
             return
+# [random_text]
 
 
+# [final_text]
 def string1():
     textsize = cv.getTextSize("OpenCV forever!", cv.FONT_HERSHEY_COMPLEX, 3, 5)
     org = (int((width - textsize[0][0])/2), int((height - textsize[0][1])/2))
     for i in range(0, 255, 2):
-        image2 = np.array(image) - i
+        image2 = cv.subtract(image, (i, i, i, 0))
         cv.putText(image2, "OpenCV forever!", org, cv.FONT_HERSHEY_COMPLEX, 3, (i, i, 255), 5, lineType)
         cv.imshow(wndname, image2)
         if cv.waitKey(DELAY) >= 0:
             return
+# [final_text]
 
 if __name__ == '__main__':
     print(__doc__)
@@ -176,9 +182,11 @@ if __name__ == '__main__':
     width, height = 1000, 700
     lineType = cv.LINE_AA  # change it to LINE_8 to see non-antialiased graphics
     x1, x2, y1, y2 = -width/2, width*3/2, -height/2, height*3/2
+    # [setup]
     image = np.zeros((height, width, 3), dtype = np.uint8)
     cv.imshow(wndname, image)
     cv.waitKey(DELAY)
+    # [setup]
     lines()
     rectangle()
     ellipse()

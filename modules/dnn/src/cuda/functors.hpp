@@ -589,6 +589,39 @@ struct SeluFunctor {
 };
 
 template <class T>
+struct GeluFunctor {
+    struct Params {
+        CUDA4DNN_HOST_DEVICE Params() { }
+    };
+
+    CUDA4DNN_DEVICE GeluFunctor() { }
+    CUDA4DNN_DEVICE GeluFunctor(const Params& params) { }
+
+    CUDA4DNN_DEVICE T operator()(T value) {
+        using csl::device::erf;
+        return static_cast<T>(0.5f) * value * (static_cast<T>(1.f) + erf(value * static_cast<T>(M_SQRT1_2)));
+    }
+};
+
+template <class T>
+struct GeluApproximationFunctor {
+    struct Params {
+        CUDA4DNN_HOST_DEVICE Params() { }
+    };
+
+    CUDA4DNN_DEVICE GeluApproximationFunctor() { }
+    CUDA4DNN_DEVICE GeluApproximationFunctor(const Params& params) { }
+
+    CUDA4DNN_DEVICE T operator()(T value) {
+        using csl::device::tanh;
+        constexpr float GELU_TANH_COEF = 0.044715f;  // cubic term of the tanh approximation
+        const T sqrt_2_pi = static_cast<T>(M_2_SQRTPI * M_SQRT1_2);
+        const T inner = sqrt_2_pi * (value + static_cast<T>(GELU_TANH_COEF) * value * value * value);
+        return static_cast<T>(0.5f) * value * (static_cast<T>(1.f) + tanh(inner));
+    }
+};
+
+template <class T>
 struct ThresholdedReluFunctor {
     struct Params {
         CUDA4DNN_HOST_DEVICE Params() : alpha(1) { }
@@ -727,6 +760,18 @@ struct DivFunctor {
 };
 
 template <class T>
+struct SubFunctor {
+    struct Params {
+        CUDA4DNN_HOST_DEVICE Params() { }
+    };
+
+    CUDA4DNN_DEVICE SubFunctor() { }
+    CUDA4DNN_DEVICE SubFunctor(const Params& params) { }
+
+    CUDA4DNN_DEVICE T operator()(T x, T y) { return x - y; }
+};
+
+template <class T>
 struct SignFunctor {
     struct Params {
         CUDA4DNN_HOST_DEVICE Params() {}
@@ -771,6 +816,61 @@ struct ReciprocalFunctor {
         return T(1.f)/value;
     }
 };
+
+template <class T>
+struct ModFunctor {
+    struct Params {
+        CUDA4DNN_HOST_DEVICE Params() {}
+    };
+
+    CUDA4DNN_DEVICE ModFunctor() { }
+    CUDA4DNN_DEVICE ModFunctor(const Params& params) { }
+
+    CUDA4DNN_DEVICE T operator()(T x, T y) {
+        int res = (int)x % (int)y;
+        T zero = T(0);
+        if ((res > (int)zero && y < zero) || (res < (int)zero && y > zero)) {
+            res += (int)y;
+        }
+        return res;
+    }
+};
+
+template <class T>
+struct FModFunctor {
+    struct Params {
+        CUDA4DNN_HOST_DEVICE Params() {}
+    };
+
+    CUDA4DNN_DEVICE FModFunctor() { }
+    CUDA4DNN_DEVICE FModFunctor(const Params& params) { }
+
+    CUDA4DNN_DEVICE T operator()(T x, T y) {
+        using csl::device::fmod;
+        return fmod(x, y);
+    }
+};
+
+template <class T>
+struct PowFunctor {
+    struct Params {
+        CUDA4DNN_HOST_DEVICE Params() {}
+    };
+
+    CUDA4DNN_DEVICE PowFunctor() { }
+    CUDA4DNN_DEVICE PowFunctor(const Params& params) { }
+
+    CUDA4DNN_DEVICE T operator()(T x, T y) {
+        using csl::device::pow;
+        return pow(x, y);
+    }
+};
+
+// powf is not correctly rounded and its last bit differs across CUDA versions; double rounds back to the CPU result
+template <>
+inline CUDA4DNN_DEVICE float PowFunctor<float>::operator()(float x, float y) {
+    return static_cast<float>(::pow(static_cast<double>(x), static_cast<double>(y)));
+}
 
 }}}} /* namespace cv::dnn::cuda4dnn::kernels */
 

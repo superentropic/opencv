@@ -28,6 +28,9 @@
 /* Clp support */
 #cmakedefine HAVE_CLP
 
+/* AMD ROCm/HIP Runtime API */
+#cmakedefine HAVE_HIP
+
 /* NVIDIA CUDA Runtime API*/
 #cmakedefine HAVE_CUDA
 
@@ -36,6 +39,7 @@
 
 /* NVIDIA CUDA Deep Neural Network (cuDNN) API*/
 #cmakedefine HAVE_CUDNN
+#cmakedefine HAVE_CUDNNJIT
 
 /* NVIDIA CUDA Fast Fourier Transform (FFT) API*/
 #cmakedefine HAVE_CUFFT
@@ -53,9 +57,6 @@
 /* Geospatial Data Abstraction Library */
 #cmakedefine HAVE_GDAL
 
-/* Halide support */
-#cmakedefine HAVE_HALIDE
-
 /* Vulkan support */
 #cmakedefine HAVE_VULKAN
 
@@ -72,11 +73,14 @@
 #cmakedefine HAVE_OPENJPEG
 #cmakedefine HAVE_JASPER
 
+/* AVIF codec */
+#cmakedefine HAVE_AVIF
+
 /* IJG JPEG codec */
 #cmakedefine HAVE_JPEG
 
-/* libpng/png.h needs to be included */
-#cmakedefine HAVE_LIBPNG_PNG_H
+/* JPEG XL codec */
+#cmakedefine HAVE_JPEGXL
 
 /* GDCM DICOM codec */
 #cmakedefine HAVE_GDCM
@@ -109,6 +113,9 @@
 /* PNG codec */
 #cmakedefine HAVE_SPNG
 
+/* HarfBuzz text shaping */
+#cmakedefine HAVE_HARFBUZZ
+
 /* Posix threads (pthreads) */
 #cmakedefine HAVE_PTHREAD
 
@@ -140,16 +147,13 @@
 /* Library was compiled with functions instrumentation */
 #cmakedefine ENABLE_INSTRUMENTATION
 
-/* OpenVX */
-#cmakedefine HAVE_OPENVX
-
 /* OpenCV trace utilities */
 #cmakedefine OPENCV_TRACE
 
-/* Library QR-code decoding */
-#cmakedefine HAVE_QUIRC
-
 /* The font "uni" (WQY MicroHei) is available */
 #cmakedefine HAVE_UNIFONT
+
+/* Rubik Italic font is compiled into imgproc as the built-in "italic" font */
+#cmakedefine HAVE_ITALICFONT
 
 #endif // OPENCV_CVCONFIG_H_INCLUDED

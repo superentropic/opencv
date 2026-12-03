@@ -1,9 +1,9 @@
-# Binaries branch name: ffmpeg/4.x_20221225
-# Binaries were created for OpenCV: 4abe6dc48d4ec6229f332cc6cf6c7e234ac8027e
-ocv_update(FFMPEG_BINARIES_COMMIT "7dd0d4f1d6fe75f05f3d3b5e38cbc96c1a2d2809")
-ocv_update(FFMPEG_FILE_HASH_BIN32 "e598ae2ece1ddf310bc49b58202fd87a")
-ocv_update(FFMPEG_FILE_HASH_BIN64 "b2a40c142c20aef9fd663fc8f85c2971")
-ocv_update(FFMPEG_FILE_HASH_CMAKE "8862c87496e2e8c375965e1277dee1c7")
+# Binaries branch name: ffmpeg/5.x_20261026
+# Binaries were created for OpenCV: f7ca3a382a311db3a14f956698bb2520bd2d96de
+ocv_update(FFMPEG_BINARIES_COMMIT "11bef4e1575a7f3c1577e726c1d7845ea02bce45")
+ocv_update(FFMPEG_FILE_HASH_BIN32 "a927745d1cedad91e91aca4788af0e26")
+ocv_update(FFMPEG_FILE_HASH_BIN64 "0b9cf6e88c8b554cccbf03653c0cccc2")
+ocv_update(FFMPEG_FILE_HASH_CMAKE "b39b4f1cc54dd9723007b7a7abe4273e")
 
 function(download_win_ffmpeg script_var)
   set(${script_var} "" PARENT_SCOPE)

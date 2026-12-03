@@ -46,6 +46,8 @@
 #include "precomp.hpp"
 #include "cap_interface.hpp"
 
+using namespace cv;
+
 #ifdef HAVE_ARAVIS_API
 
 #include <arv.h>
@@ -89,29 +91,30 @@
 #define MODE_Y16    CV_FOURCC_MACRO('Y','1','6',' ')
 #define MODE_GRBG   CV_FOURCC_MACRO('G','R','B','G')
 
-#define CLIP(a,b,c) (cv::max(cv::min((a),(c)),(b)))
+#define CLIP(a,b,c) (std::max(std::min((a),(c)),(b)))
 
 /********************* Capturing video from camera via Aravis *********************/
 
-class CvCaptureCAM_Aravis : public CvCapture
+class CvCaptureCAM_Aravis : public IVideoCapture
 {
 public:
     CvCaptureCAM_Aravis();
-    virtual ~CvCaptureCAM_Aravis()
+    ~CvCaptureCAM_Aravis()
     {
         close();
     }
 
-    virtual bool open(int);
-    virtual void close();
-    virtual double getProperty(int) const CV_OVERRIDE;
-    virtual bool setProperty(int, double) CV_OVERRIDE;
-    virtual bool grabFrame() CV_OVERRIDE;
-    virtual IplImage* retrieveFrame(int) CV_OVERRIDE;
-    virtual int getCaptureDomain() CV_OVERRIDE
+    bool open(int);
+    void close();
+    double getProperty(int) const CV_OVERRIDE;
+    bool setProperty(int, double) CV_OVERRIDE;
+    bool grabFrame() CV_OVERRIDE;
+    bool retrieveFrame(int, OutputArray) CV_OVERRIDE;
+    int getCaptureDomain() CV_OVERRIDE
     {
         return cv::CAP_ARAVIS;
     }
+    bool isOpened() const CV_OVERRIDE { return stream != NULL; }
 
 protected:
     bool create(int);
@@ -122,7 +125,9 @@ protected:
 
     bool getDeviceNameById(int id, std::string &device);
 
-    void autoExposureControl(IplImage*);
+    void autoExposureControl(const Mat &);
+
+    double getExpectedMidGrey(ArvPixelFormat fmt) const;
 
     ArvCamera       *camera;                // Camera to control.
     ArvStream       *stream;                // Object for video stream reception.
@@ -167,8 +172,6 @@ protected:
 
     unsigned        frameID;                // current frame id
     unsigned        prevFrameID;
-
-    IplImage        *frame;                 // local frame copy
 };
 
 
@@ -190,7 +193,6 @@ CvCaptureCAM_Aravis::CvCaptureCAM_Aravis()
     allowAutoTrigger = false;
 
     num_buffers = 10;
-    frame = NULL;
 }
 
 void CvCaptureCAM_Aravis::close()
@@ -269,6 +271,19 @@ bool CvCaptureCAM_Aravis::open( int index )
 
         // get initial values
         pixelFormat = arv_camera_get_pixel_format(camera, NULL);
+
+        // If camera's pixel format is not one of the supported formats, set a default
+        if (pixelFormat != ARV_PIXEL_FORMAT_MONO_8 &&
+            pixelFormat != ARV_PIXEL_FORMAT_BAYER_GR_8 &&
+            pixelFormat != ARV_PIXEL_FORMAT_MONO_12 &&
+            pixelFormat != ARV_PIXEL_FORMAT_MONO_16) {
+            pixelFormat = ARV_PIXEL_FORMAT_MONO_8;
+            arv_camera_set_pixel_format(camera, pixelFormat, NULL);
+            CV_LOG_WARNING(NULL, "Current camera pixel format is not supported. Failed back to MONO_8.");
+        }
+
+        midGrey = getExpectedMidGrey(pixelFormat);
+
         exposure = exposureAvailable ? arv_camera_get_exposure_time(camera, NULL) : 0;
         gain = gainAvailable ? arv_camera_get_gain(camera, NULL) : 0;
         fps = arv_camera_get_frame_rate(camera, NULL);
@@ -314,51 +329,37 @@ bool CvCaptureCAM_Aravis::grabFrame()
     return false;
 }
 
-IplImage* CvCaptureCAM_Aravis::retrieveFrame(int)
+bool CvCaptureCAM_Aravis::retrieveFrame(int, OutputArray arr)
 {
     if(framebuffer) {
         int depth = 0, channels = 0;
         switch(pixelFormat) {
             case ARV_PIXEL_FORMAT_MONO_8:
             case ARV_PIXEL_FORMAT_BAYER_GR_8:
-                depth = IPL_DEPTH_8U;
+                depth = CV_8U;
                 channels = 1;
                 break;
             case ARV_PIXEL_FORMAT_MONO_12:
             case ARV_PIXEL_FORMAT_MONO_16:
-                depth = IPL_DEPTH_16U;
+                depth = CV_16U;
                 channels = 1;
                 break;
+            default:
+                return false;
         }
-        if(depth && channels) {
-            IplImage src;
-            cvInitImageHeader( &src, cvSize( width, height ), depth, channels, IPL_ORIGIN_TL, 4 );
-
-            cvSetData( &src, framebuffer, src.widthStep );
-            if( !frame ||
-                 frame->width != src.width ||
-                 frame->height != src.height ||
-                 frame->depth != src.depth ||
-                 frame->nChannels != src.nChannels) {
-
-                cvReleaseImage( &frame );
-                frame = cvCreateImage( cvGetSize(&src), src.depth, channels );
-            }
-            cvCopy(&src, frame);
-
-            if(controlExposure && ((frameID - prevFrameID) >= 3)) {
-                // control exposure every third frame
-                // i.e. skip frame taken with previous exposure setup
-                autoExposureControl(frame);
-            }
-
-            return frame;
+        Mat src(Size( width, height ), CV_MAKE_TYPE(depth, channels), framebuffer);
+        if(controlExposure && ((frameID - prevFrameID) >= 3)) {
+            // control exposure every third frame
+            // i.e. skip frame taken with previous exposure setup
+            autoExposureControl(src);
         }
+        src.copyTo(arr);
+        return true;
     }
-    return NULL;
+    return false;
 }
 
-void CvCaptureCAM_Aravis::autoExposureControl(IplImage* image)
+void CvCaptureCAM_Aravis::autoExposureControl(const Mat & image)
 {
     // Software control of exposure parameters utilizing
     // automatic change of exposure time & gain
@@ -367,10 +368,8 @@ void CvCaptureCAM_Aravis::autoExposureControl(IplImage* image)
     // - to increase brightness, first increase time then gain
     // - to decrease brightness, first decrease gain then time
 
-    cv::Mat m = cv::cvarrToMat(image);
-
     // calc mean value for luminance or green channel
-    double brightness = cv::mean(m)[image->nChannels > 1 ? 1 : 0];
+    double brightness = cv::mean(image)[image.channels() > 1 ? 1 : 0];
     if(brightness < 1) brightness = 1;
 
     // mid point - 100 % means no change
@@ -384,7 +383,7 @@ void CvCaptureCAM_Aravis::autoExposureControl(IplImage* image)
     midGrey = brightness;
 
     double maxe = 1e6 / fps;
-    double ne = CLIP( ( exposure * d ) / ( dmid * pow(sqrt(2), -2 * exposureCompensation) ), exposureMin, maxe);
+    double ne = CLIP( ( exposure * d ) / ( dmid * std::pow(sqrt(2), -2 * exposureCompensation) ), exposureMin, maxe);
 
     // if change of value requires intervention
     if(std::fabs(d-dmid) > 5) {
@@ -437,41 +436,41 @@ void CvCaptureCAM_Aravis::autoExposureControl(IplImage* image)
 double CvCaptureCAM_Aravis::getProperty( int property_id ) const
 {
     switch(property_id) {
-        case CV_CAP_PROP_POS_MSEC:
+        case CAP_PROP_POS_MSEC:
             return (double)frameID/fps;
 
-        case CV_CAP_PROP_FRAME_WIDTH:
+        case CAP_PROP_FRAME_WIDTH:
             return width;
 
-        case CV_CAP_PROP_FRAME_HEIGHT:
+        case CAP_PROP_FRAME_HEIGHT:
             return height;
 
-        case CV_CAP_PROP_AUTO_EXPOSURE:
+        case CAP_PROP_AUTO_EXPOSURE:
             return (controlExposure ? 1 : 0);
 
-    case CV_CAP_PROP_BRIGHTNESS:
+    case CAP_PROP_BRIGHTNESS:
         return exposureCompensation;
 
-        case CV_CAP_PROP_EXPOSURE:
+        case CAP_PROP_EXPOSURE:
             if(exposureAvailable) {
                 /* exposure time in seconds, like 1/100 s */
                 return arv_camera_get_exposure_time(camera, NULL) / 1e6;
             }
             break;
 
-        case CV_CAP_PROP_FPS:
+        case CAP_PROP_FPS:
             if(fpsAvailable) {
                 return arv_camera_get_frame_rate(camera, NULL);
             }
             break;
 
-        case CV_CAP_PROP_GAIN:
+        case CAP_PROP_GAIN:
             if(gainAvailable) {
                 return arv_camera_get_gain(camera, NULL);
             }
             break;
 
-        case CV_CAP_PROP_FOURCC:
+        case CAP_PROP_FOURCC:
             {
                 ArvPixelFormat currFormat = arv_camera_get_pixel_format(camera, NULL);
                 switch( currFormat ) {
@@ -487,7 +486,7 @@ double CvCaptureCAM_Aravis::getProperty( int property_id ) const
             }
             break;
 
-        case CV_CAP_PROP_BUFFERSIZE:
+        case CAP_PROP_BUFFERSIZE:
             if(stream) {
                 int in, out;
                 arv_stream_get_n_buffers(stream, &in, &out);
@@ -502,13 +501,33 @@ double CvCaptureCAM_Aravis::getProperty( int property_id ) const
         }
         break;
     }
-    return -1.0;
+    return CAP_PROP_UNKNOWN;
+}
+
+double CvCaptureCAM_Aravis::getExpectedMidGrey(ArvPixelFormat fmt) const
+{
+    double grey = 0.;
+    switch(fmt)
+    {
+        case ARV_PIXEL_FORMAT_MONO_8:
+        case ARV_PIXEL_FORMAT_BAYER_GR_8:
+            grey = 128.;
+            break;
+        case ARV_PIXEL_FORMAT_MONO_12:
+            grey = 2048.;
+            break;
+        case ARV_PIXEL_FORMAT_MONO_16:
+            grey = 32768.;
+            break;
+    }
+
+    return grey;
 }
 
 bool CvCaptureCAM_Aravis::setProperty( int property_id, double value )
 {
     switch(property_id) {
-        case CV_CAP_PROP_AUTO_EXPOSURE:
+        case CAP_PROP_AUTO_EXPOSURE:
             if(exposureAvailable || gainAvailable) {
                 if( (controlExposure = (bool)(int)value) ) {
                     exposure = exposureAvailable ? arv_camera_get_exposure_time(camera, NULL) : 0;
@@ -516,11 +535,11 @@ bool CvCaptureCAM_Aravis::setProperty( int property_id, double value )
                 }
             }
             break;
-    case CV_CAP_PROP_BRIGHTNESS:
+    case CAP_PROP_BRIGHTNESS:
        exposureCompensation = CLIP(value, -3., 3.);
        break;
 
-        case CV_CAP_PROP_EXPOSURE:
+        case CAP_PROP_EXPOSURE:
             if(exposureAvailable) {
                 /* exposure time in seconds, like 1/100 s */
                 value *= 1e6; // -> from s to us
@@ -529,13 +548,13 @@ bool CvCaptureCAM_Aravis::setProperty( int property_id, double value )
                 break;
             } else return false;
 
-        case CV_CAP_PROP_FPS:
+        case CAP_PROP_FPS:
             if(fpsAvailable) {
                 arv_camera_set_frame_rate(camera, fps = CLIP(value, fpsMin, fpsMax), NULL);
                 break;
             } else return false;
 
-        case CV_CAP_PROP_GAIN:
+        case CAP_PROP_GAIN:
             if(gainAvailable) {
                 if ( (autoGain = (-1 == value) ) )
                     break;
@@ -544,37 +563,35 @@ bool CvCaptureCAM_Aravis::setProperty( int property_id, double value )
                 break;
             } else return false;
 
-        case CV_CAP_PROP_FOURCC:
+        case CAP_PROP_FOURCC:
             {
                 ArvPixelFormat newFormat = pixelFormat;
                 switch((int)value) {
                     case MODE_GREY:
                     case MODE_Y800:
                         newFormat = ARV_PIXEL_FORMAT_MONO_8;
-                        targetGrey = 128;
                         break;
                     case MODE_Y12:
                         newFormat = ARV_PIXEL_FORMAT_MONO_12;
-                        targetGrey = 2048;
                         break;
                     case MODE_Y16:
                         newFormat = ARV_PIXEL_FORMAT_MONO_16;
-                        targetGrey = 32768;
                         break;
                     case MODE_GRBG:
                         newFormat = ARV_PIXEL_FORMAT_BAYER_GR_8;
-                        targetGrey = 128;
                         break;
                 }
+
                 if(newFormat != pixelFormat) {
                     stopCapture();
                     arv_camera_set_pixel_format(camera, pixelFormat = newFormat, NULL);
+                    midGrey = getExpectedMidGrey(newFormat);
                     startCapture();
                 }
             }
             break;
 
-        case CV_CAP_PROP_BUFFERSIZE:
+        case CAP_PROP_BUFFERSIZE:
             {
                 int x = (int)value;
                 if((x > 0) && (x != num_buffers)) {
@@ -621,13 +638,50 @@ bool CvCaptureCAM_Aravis::startCapture()
 
 cv::Ptr<cv::IVideoCapture> cv::create_Aravis_capture( int index )
 {
-    CvCaptureCAM_Aravis* capture = new CvCaptureCAM_Aravis;
-
+    Ptr<CvCaptureCAM_Aravis> capture = makePtr<CvCaptureCAM_Aravis>();
     if(capture->open(index)) {
-        return cv::makePtr<cv::LegacyCapture>(capture);
+        return capture;
+    }
+    return NULL;
+}
+
+// Build a human readable name for the device with the given index in the
+// cached Aravis device list. arv_update_device_list() shall be called before.
+static std::string aravisDeviceName(unsigned int index)
+{
+    const char *vendor = arv_get_device_vendor(index);
+    const char *model = arv_get_device_model(index);
+    const char *id = arv_get_device_id(index);
+
+    std::string name;
+    if(vendor && vendor[0])
+        name = vendor;
+    if(model && model[0]) {
+        if(!name.empty())
+            name += " ";
+        name += model;
+    }
+    if(id && id[0]) {
+        if(name.empty())
+            name = id;
+        else
+            name += cv::format(" (%s)", id);
     }
 
-    delete capture;
-    return NULL;
+    return name;
+}
+
+std::vector<cv::VideoDeviceInfo> cv::enumerate_Aravis_devices()
+{
+    std::vector<VideoDeviceInfo> result;
+
+    arv_update_device_list();
+
+    const unsigned int count = arv_get_n_devices();
+    for(unsigned int i = 0; i < count; i++) {
+        result.push_back(makeVideoDeviceInfo((int)i, CAP_ARAVIS, aravisDeviceName(i)));
+    }
+
+    return result;
 }
 #endif

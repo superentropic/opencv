@@ -8,8 +8,10 @@
 #include "error.hpp"
 #include "stream.hpp"
 #include "pointer.hpp"
+#include "memory.hpp"
 
 #include <opencv2/core.hpp>
+#include <opencv2/core/utils/configuration.private.hpp>
 
 #include <cublas_v2.h>
 
@@ -71,13 +73,18 @@ namespace cv { namespace dnn { namespace cuda4dnn { namespace csl { namespace cu
 
         /** creates a cuBLAS handle and associates it with the stream specified
          *
+         * FP32 GEMMs use TF32 tensor cores only if \p allowTF32 is set.
+         *
          * Exception Guarantee: Basic
          */
-        UniqueHandle(Stream strm) : stream(std::move(strm)) {
+        UniqueHandle(Stream strm, bool allowTF32) : stream(std::move(strm)) {
             CV_Assert(stream);
             CUDA4DNN_CHECK_CUBLAS(cublasCreate(&handle));
             try {
                 CUDA4DNN_CHECK_CUBLAS(cublasSetStream(handle, stream.get()));
+#if CUDART_VERSION >= 11000
+                CUDA4DNN_CHECK_CUBLAS(cublasSetMathMode(handle, allowTF32 ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_DEFAULT_MATH));
+#endif
             } catch (...) {
                 /* cublasDestroy won't throw if a valid handle is passed */
                 CUDA4DNN_CHECK_CUBLAS(cublasDestroy(handle));
@@ -136,7 +143,7 @@ namespace cv { namespace dnn { namespace cuda4dnn { namespace csl { namespace cu
          *
          * Exception Guarantee: Basic
          */
-        Handle(Stream strm) : handle(std::make_shared<UniqueHandle>(std::move(strm))) { }
+        Handle(Stream strm, bool allowTF32) : handle(std::make_shared<UniqueHandle>(std::move(strm), allowTF32)) { }
 
         Handle& operator=(const Handle&) = default;
         Handle& operator=(Handle&&) = default;
@@ -154,7 +161,7 @@ namespace cv { namespace dnn { namespace cuda4dnn { namespace csl { namespace cu
         std::shared_ptr<UniqueHandle> handle;
     };
 
-    /** @brief GEMM for colummn-major matrices
+    /** @brief GEMM for column-major matrices
      *
      * \f$ C = \alpha AB + \beta C \f$
      *
@@ -204,6 +211,21 @@ namespace cv { namespace dnn { namespace cuda4dnn { namespace csl { namespace cu
             ildb = static_cast<int>(ldb),
             ildc = static_cast<int>(ldc);
 
+#if CUDART_VERSION >= 11000
+        /* CUBLAS_COMPUTE_32F takes float scale factors */
+        const float falpha = static_cast<float>(alpha), fbeta = static_cast<float>(beta);
+        CUDA4DNN_CHECK_CUBLAS(
+            cublasGemmEx(
+                handle.get(),
+                opa, opb,
+                irows_c, icols_c, icommon_dim,
+                &falpha, A.get(), CUDA_R_16F, ilda,
+                B.get(), CUDA_R_16F, ildb,
+                &fbeta, C.get(), CUDA_R_16F, ildc,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT
+            )
+        );
+#else
         CUDA4DNN_CHECK_CUBLAS(
             cublasHgemm(
                 handle.get(),
@@ -214,6 +236,7 @@ namespace cv { namespace dnn { namespace cuda4dnn { namespace csl { namespace cu
                 &beta, C.get(), ildc
             )
         );
+#endif
     }
 
     template <> inline
@@ -247,7 +270,7 @@ namespace cv { namespace dnn { namespace cuda4dnn { namespace csl { namespace cu
         );
     }
 
-    /** @brief Strided batched GEMM for colummn-major matrices
+    /** @brief Strided batched GEMM for column-major matrices
      *
      * \f$ C_i = \alpha A_i B_i + \beta C_i \f$ for a stack of matrices A, B and C indexed by i
      *
@@ -310,6 +333,22 @@ namespace cv { namespace dnn { namespace cuda4dnn { namespace csl { namespace cu
 
         CV_Assert(stride_c >= irows_c * icols_c); // output matrices must not overlap
 
+#if CUDART_VERSION >= 11000
+        /* CUBLAS_COMPUTE_32F takes float scale factors */
+        const float falpha = static_cast<float>(alpha), fbeta = static_cast<float>(beta);
+        CUDA4DNN_CHECK_CUBLAS(
+            cublasGemmStridedBatchedEx(
+                handle.get(),
+                opa, opb,
+                irows_c, icols_c, icommon_dim,
+                &falpha, A.get(), CUDA_R_16F, ilda, stride_a,
+                B.get(), CUDA_R_16F, ildb, stride_b,
+                &fbeta, C.get(), CUDA_R_16F, ildc, stride_c,
+                batch_count,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT
+            )
+        );
+#else
         CUDA4DNN_CHECK_CUBLAS(
             cublasHgemmStridedBatched(
                 handle.get(),
@@ -321,6 +360,7 @@ namespace cv { namespace dnn { namespace cuda4dnn { namespace csl { namespace cu
                 batch_count
             )
         );
+#endif
     }
 
     template <> inline

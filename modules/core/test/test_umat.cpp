@@ -978,7 +978,7 @@ TEST(UMat, setOpenCL)
     // save the current state
     bool useOCL = cv::ocl::useOpenCL();
 
-    Mat m = (Mat_<uchar>(3,3)<<0,1,2,3,4,5,6,7,8);
+    Mat m = Mat_<uchar>({3, 3}, {0,1,2,3,4,5,6,7,8});
 
     cv::ocl::setUseOpenCL(true);
     UMat um1;
@@ -1177,6 +1177,14 @@ TEST(UMat, async_cleanup_without_call_chain_warning)
     }
 }
 
+TEST(UMat, copyToConvertTo_Empty)
+{
+    cv::UMat A(0, 0, CV_16SC2), B, C;
+    A.copyTo(B);
+    ASSERT_EQ(A.type(), B.type());
+    A.convertTo(C, CV_32SC2);
+    ASSERT_EQ(C.type(), CV_32SC2);
+}
 
 ///////////// oclCleanupCallback threadsafe check (#5062) /////////////////////
 
@@ -1450,6 +1458,37 @@ TEST(UMat, exceptions_refcounts_issue_20594)
     // reset UMat to good state
     umat1.u->refcount = 0;
     umat1.u->handle = original_handle;
+}
+
+TEST(UMat, copy_scalar)
+{
+    Mat m(0, nullptr, CV_32F), m2;
+    m.at<float>(0) = 5;
+    UMat um;
+    m.copyTo(um);
+    um.copyTo(m2);
+    EXPECT_EQ(0, m2.dims);
+    EXPECT_EQ(1, m2.cols);
+    EXPECT_EQ(5.f, m2.at<float>(0));
+}
+
+// a host UMat copied into a UMat of another allocator is uploaded into it
+TEST(UMat, copyTo_across_allocators)
+{
+    Mat src(20, 30, CV_32FC3);
+    randu(src, 0, 10);
+
+    UMat host;
+    host.allocator = Mat::getDefaultAllocator();
+    src.copyTo(host);
+
+    UMat dev;
+    dev.fitSameSize(host, host.type());
+    host.copyTo(dev);
+
+    Mat back;
+    dev.copyTo(back);
+    EXPECT_EQ(0, cvtest::norm(src, back, NORM_INF));
 }
 
 } } // namespace opencv_test::ocl

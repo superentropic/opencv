@@ -1,6 +1,9 @@
 Install OpenCV-Python in Fedora {#tutorial_py_setup_in_fedora}
 ===============================
 
+@warning
+The instruction is deprecated. Please use OpenCV-Python package instead. See https://github.com/opencv/opencv-python for more details
+
 Goals
 -----
 
@@ -236,9 +239,6 @@ To build the documentation, just enter following commands:
 make doxygen
 @endcode
 Then open opencv/build/doc/doxygen/html/index.html and bookmark it in the browser.
-
-Additional Resources
---------------------
 
 Exercises
 ---------

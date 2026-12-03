@@ -59,7 +59,7 @@ static float sizeCal(float w, float h)
 {
     float pad = (w + h) * 0.5f;
     float sz2 = (w + pad) * (h + pad);
-    return sqrt(sz2);
+    return std::sqrt(sz2);
 }
 
 static Mat sizeCal(const Mat& w, const Mat& h)
@@ -87,18 +87,26 @@ class TrackerNanoImpl : public TrackerNano
 {
 public:
     TrackerNanoImpl(const TrackerNano::Params& parameters)
-        : params(parameters)
     {
-        backbone = dnn::readNet(params.backbone);
-        neckhead = dnn::readNet(params.neckhead);
+        backbone = dnn::readNet(parameters.backbone);
+        neckhead = dnn::readNet(parameters.neckhead);
 
         CV_Assert(!backbone.empty());
         CV_Assert(!neckhead.empty());
 
-        backbone.setPreferableBackend(params.backend);
-        backbone.setPreferableTarget(params.target);
-        neckhead.setPreferableBackend(params.backend);
-        neckhead.setPreferableTarget(params.target);
+        backbone.setPreferableBackend(parameters.backend);
+        backbone.setPreferableTarget(parameters.target);
+        neckhead.setPreferableBackend(parameters.backend);
+        neckhead.setPreferableTarget(parameters.target);
+    }
+
+    TrackerNanoImpl(const dnn::Net& _backbone, const dnn::Net& _neckhead)
+    {
+        CV_Assert(!_backbone.empty());
+        CV_Assert(!_neckhead.empty());
+
+        backbone = _backbone;
+        neckhead = _neckhead;
     }
 
     void init(InputArray image, const Rect& boundingBox) CV_OVERRIDE;
@@ -109,8 +117,6 @@ public:
     std::vector<float> targetSz = {0, 0};  // H and W of bounding box
     std::vector<float> targetPos = {0, 0}; // center point of bounding box (x, y)
     float tracking_score;
-
-    TrackerNano::Params params;
 
     struct trackerConfig
     {
@@ -133,9 +139,8 @@ protected:
     Mat grid2searchX, grid2searchY;
 
     dnn::Net backbone, neckhead;
-    Mat image;
 
-    void getSubwindow(Mat& dstCrop, Mat& srcImg, int originalSz, int resizeSz);
+    void getSubwindow(Mat& dstCrop, const Mat& srcImg, int originalSz, int resizeSz);
     void generateGrids();
 };
 
@@ -167,7 +172,7 @@ void TrackerNanoImpl::init(InputArray image_, const Rect &boundingBox_)
 {
     scoreSize = (instanceSize - exemplarSize) / trackState.totalStride + 8;
     trackState = trackerConfig();
-    image = image_.getMat().clone();
+    const Mat image = image_.getMat();
 
     // convert Rect2d from left-up to center.
     targetPos[0] = float(boundingBox_.x) + float(boundingBox_.width) * 0.5f;
@@ -182,7 +187,7 @@ void TrackerNanoImpl::init(InputArray image_, const Rect &boundingBox_)
     float sumSz = targetSz[0] + targetSz[1];
     float wExtent = targetSz[0] + trackState.contextAmount * (sumSz);
     float hExtent = targetSz[1] + trackState.contextAmount * (sumSz);
-    int sz = int(cv::sqrt(wExtent * hExtent));
+    int sz = int(std::sqrt(wExtent * hExtent));
 
     Mat crop;
     getSubwindow(crop, image, sz, exemplarSize);
@@ -196,9 +201,8 @@ void TrackerNanoImpl::init(InputArray image_, const Rect &boundingBox_)
     generateGrids();
 }
 
-void TrackerNanoImpl::getSubwindow(Mat& dstCrop, Mat& srcImg, int originalSz, int resizeSz)
+void TrackerNanoImpl::getSubwindow(Mat& dstCrop, const Mat& srcImg, int originalSz, int resizeSz)
 {
-    Scalar avgChans = mean(srcImg);
     Size imgSz = srcImg.size();
     int c = (originalSz + 1) / 2;
 
@@ -226,6 +230,8 @@ void TrackerNanoImpl::getSubwindow(Mat& dstCrop, Mat& srcImg, int originalSz, in
     }
     else // Crop image with padding, and the padding value is avgChans
     {
+        // The mean over the whole frame is only needed for the padding value.
+        Scalar avgChans = mean(srcImg);
         cv::Mat tmpMat;
         cv::copyMakeBorder(srcImg, tmpMat, top_pad, bottom_pad, left_pad, right_pad, cv::BORDER_CONSTANT, avgChans);
         cropImg = tmpMat(cv::Rect(context_xmin, context_ymin, context_xmax - context_xmin + 1, context_ymax - context_ymin + 1));
@@ -235,14 +241,14 @@ void TrackerNanoImpl::getSubwindow(Mat& dstCrop, Mat& srcImg, int originalSz, in
 
 bool TrackerNanoImpl::update(InputArray image_, Rect &boundingBoxRes)
 {
-    image = image_.getMat().clone();
-    int targetSzSum = (int)(targetSz[0] + targetSz[1]);
+    const Mat image = image_.getMat();
+    float targetSzSum = targetSz[0] + targetSz[1];
 
     float wc = targetSz[0] + trackState.contextAmount * targetSzSum;
     float hc = targetSz[1] + trackState.contextAmount * targetSzSum;
-    float sz = cv::sqrt(wc * hc);
+    float sz = std::sqrt(wc * hc);
     float scale_z = exemplarSize / sz;
-    float sx = sz * (instanceSize / exemplarSize);
+    float sx = sz * (float(instanceSize) / exemplarSize);
     targetSz[0] *= scale_z;
     targetSz[1] *= scale_z;
 
@@ -278,7 +284,7 @@ bool TrackerNanoImpl::update(InputArray image_, Rect &boundingBoxRes)
 
     // size penalty
     // scale penalty
-    Mat sc = sizeCal(predX2 - predX1, predY2 - predY1)/sizeCal(targetPos[0], targetPos[1]);
+    Mat sc = sizeCal(predX2 - predX1, predY2 - predY1)/sizeCal(targetSz[0], targetSz[1]);
     elementReciprocalMax(sc);
 
     // ratio penalty
@@ -326,8 +332,11 @@ bool TrackerNanoImpl::update(InputArray image_, Rect &boundingBoxRes)
 
     resX = std::max(0.f, std::min((float)imgSize.width, resX));
     resY = std::max(0.f, std::min((float)imgSize.height, resY));
-    resW = std::max(10.f, std::min((float)imgSize.width, resW));
-    resH = std::max(10.f, std::min((float)imgSize.height, resH));
+    // Keep the size positive, but do not inflate small targets: a 10 px floor (inherited from pysot)
+    // makes the reported box larger than the object and, through the scale penalty, penalizes
+    // correctly sized candidates on the next frame.
+    resW = std::max(1.f, std::min((float)imgSize.width, resW));
+    resH = std::max(1.f, std::min((float)imgSize.height, resH));
 
     targetPos[0] = resX;
     targetPos[1] = resY;
@@ -347,6 +356,11 @@ float TrackerNanoImpl::getTrackingScore()
 Ptr<TrackerNano> TrackerNano::create(const TrackerNano::Params& parameters)
 {
     return makePtr<TrackerNanoImpl>(parameters);
+}
+
+Ptr<TrackerNano> TrackerNano::create(const dnn::Net& backbone, const dnn::Net& neckhead)
+{
+    return makePtr<TrackerNanoImpl>(backbone, neckhead);
 }
 
 #else  // OPENCV_HAVE_DNN

@@ -6,6 +6,11 @@
 #include "precomp.hpp"
 #include "opencl_kernels_core.hpp"
 #include "convert.hpp"
+#include "channel_permutation.simd.hpp"
+#include "channel_permutation.simd_declarations.hpp"
+
+#include <bitset>
+#include <functional>
 
 /****************************************************************************************\
 *                       Generalized split/merge: mixing channels                         *
@@ -46,47 +51,107 @@ mixChannels_( const T** src, const int* sdelta,
 }
 
 
-static void mixChannels8u( const uchar** src, const int* sdelta,
-                           uchar** dst, const int* ddelta,
+static void mixChannels8u( const void** src, const int* sdelta,
+                           void** dst, const int* ddelta,
                            int len, int npairs )
 {
-    mixChannels_(src, sdelta, dst, ddelta, len, npairs);
+    mixChannels_((const uchar**)src, sdelta, (uchar**)dst, ddelta, len, npairs);
 }
 
-static void mixChannels16u( const ushort** src, const int* sdelta,
-                            ushort** dst, const int* ddelta,
+static void mixChannels16u( const void** src, const int* sdelta,
+                            void** dst, const int* ddelta,
                             int len, int npairs )
 {
-    mixChannels_(src, sdelta, dst, ddelta, len, npairs);
+    mixChannels_((const ushort**)src, sdelta, (ushort**)dst, ddelta, len, npairs);
 }
 
-static void mixChannels32s( const int** src, const int* sdelta,
-                            int** dst, const int* ddelta,
+static void mixChannels32s( const void** src, const int* sdelta,
+                            void** dst, const int* ddelta,
                             int len, int npairs )
 {
-    mixChannels_(src, sdelta, dst, ddelta, len, npairs);
+    mixChannels_((const int**)src, sdelta, (int**)dst, ddelta, len, npairs);
 }
 
-static void mixChannels64s( const int64** src, const int* sdelta,
-                            int64** dst, const int* ddelta,
+static void mixChannels64s( const void** src, const int* sdelta,
+                            void** dst, const int* ddelta,
                             int len, int npairs )
 {
-    mixChannels_(src, sdelta, dst, ddelta, len, npairs);
+    mixChannels_((const int64**)src, sdelta, (int64**)dst, ddelta, len, npairs);
 }
 
-typedef void (*MixChannelsFunc)( const uchar** src, const int* sdelta,
-        uchar** dst, const int* ddelta, int len, int npairs );
+typedef void (*MixChannelsFunc)( const void** src, const int* sdelta,
+        void** dst, const int* ddelta, int len, int npairs );
 
 static MixChannelsFunc getMixchFunc(int depth)
 {
-    static MixChannelsFunc mixchTab[] =
+    static MixChannelsFunc mixchTab[CV_DEPTH_MAX] =
     {
-        (MixChannelsFunc)mixChannels8u, (MixChannelsFunc)mixChannels8u, (MixChannelsFunc)mixChannels16u,
-        (MixChannelsFunc)mixChannels16u, (MixChannelsFunc)mixChannels32s, (MixChannelsFunc)mixChannels32s,
-        (MixChannelsFunc)mixChannels64s, 0
+        mixChannels8u, mixChannels8u, mixChannels16u,
+        mixChannels16u, mixChannels32s, mixChannels32s,
+        mixChannels64s, mixChannels16u, mixChannels16u,
+        mixChannels8u, mixChannels64s, mixChannels64s,
+        mixChannels32s, mixChannels8u, mixChannels8u
     };
 
     return mixchTab[depth];
+}
+
+static bool tryPermuteChannels(const Mat& src, const Mat& dst, const int* fromTo, size_t npairs,
+                               NAryMatIterator& it)
+{
+    const int channels = src.channels();
+    if (npairs != static_cast<size_t>(channels) || src.type() != dst.type() || src.empty() || dst.empty())
+        return false;
+
+    const size_t elemSize = src.elemSize1();
+    const size_t pixels = it.size * it.nplanes;
+    const bool bytes = channels >= 5 && channels <= 16 && elemSize == 1 && it.size >= 16 && pixels >= 1024;
+    const bool wide32 = channels >= 32 && elemSize == 4 && pixels >= 65536;
+    const bool small = channels >= 2 && channels <= 4 && elemSize <= 4;
+    if (!(small || bytes || wide32))
+        return false;
+
+    // Preserve the existing write order for overlapping matrices.
+    const size_t planeBytes = it.size * src.elemSize();
+    const size_t totalBytes = it.nplanes * planeBytes;
+    const uchar* srcStart = src.isContinuous() ? src.data : src.datastart;
+    const uchar* srcEnd = src.isContinuous() ? src.data + totalBytes : src.dataend;
+    const uchar* dstStart = dst.isContinuous() ? dst.data : dst.datastart;
+    const uchar* dstEnd = dst.isContinuous() ? dst.data + totalBytes : dst.dataend;
+    std::less<const uchar*> less;
+    if (less(srcStart, dstEnd) && less(dstStart, srcEnd))
+        return false;
+
+    int order[CV_CN_MAX];
+    std::fill_n(order, channels, -1);
+    std::bitset<CV_CN_MAX> used;
+    bool identity = true;
+    for (size_t pair = 0; pair < npairs; ++pair)
+    {
+        const int from = fromTo[2 * pair];
+        const int to = fromTo[2 * pair + 1];
+        if (from < 0 || order[to] >= 0 || used[from])
+            return false;
+        order[to] = from;
+        used[from] = true;
+        identity &= from == to;
+    }
+
+    if (identity)
+    {
+        for (size_t plane = 0; plane < it.nplanes; ++plane, ++it)
+            std::memcpy(it.ptrs[1], it.ptrs[0], planeBytes);
+        return true;
+    }
+    if (bytes)
+    {
+        CV_CPU_DISPATCH(permuteByteChannels, (it, order, channels), CV_CPU_DISPATCH_MODES_ALL);
+    }
+    if (wide32)
+    {
+        CV_CPU_DISPATCH(permuteWideChannels, (it, order, channels), CV_CPU_DISPATCH_MODES_ALL);
+    }
+    CV_CPU_DISPATCH(permuteSmallChannels, (it, order, channels, elemSize), CV_CPU_DISPATCH_MODES_ALL);
 }
 
 } // cv::
@@ -112,9 +177,15 @@ void cv::mixChannels( const Mat* src, size_t nsrcs, Mat* dst, size_t ndsts, cons
     int *sdelta = (int*)(tab + npairs*4), *ddelta = sdelta + npairs;
 
     for( i = 0; i < nsrcs; i++ )
+    {
+        CV_Assert( !src[i].empty() && src[i].size == dst[0].size && src[i].depth() == depth );
         arrays[i] = &src[i];
+    }
     for( i = 0; i < ndsts; i++ )
+    {
+        CV_Assert( !dst[i].empty() && dst[i].size == dst[0].size && dst[i].depth() == depth );
         arrays[i + nsrcs] = &dst[i];
+    }
     ptrs[nsrcs + ndsts] = 0;
 
     for( i = 0; i < npairs; i++ )
@@ -146,6 +217,10 @@ void cv::mixChannels( const Mat* src, size_t nsrcs, Mat* dst, size_t ndsts, cons
     NAryMatIterator it(arrays, ptrs, (int)(nsrcs + ndsts));
     int total = (int)it.size, blocksize = std::min(total, (int)((BLOCK_SIZE + esz1-1)/esz1));
     MixChannelsFunc func = getMixchFunc(depth);
+    CV_Assert(func);
+
+    if (nsrcs == 1 && ndsts == 1 && tryPermuteChannels(src[0], dst[0], fromTo, npairs, it))
+        return;
 
     for( i = 0; i < it.nplanes; i++, ++it )
     {
@@ -158,7 +233,7 @@ void cv::mixChannels( const Mat* src, size_t nsrcs, Mat* dst, size_t ndsts, cons
         for( int t = 0; t < total; t += blocksize )
         {
             int bsz = std::min(total - t, blocksize);
-            func( srcs, sdelta, dsts, ddelta, bsz, (int)npairs );
+            func( (const void**)srcs, sdelta, (void **)dsts, ddelta, bsz, (int)npairs );
 
             if( t + blocksize < total )
                 for( k = 0; k < npairs; k++ )
@@ -429,7 +504,10 @@ void cv::extractChannel(InputArray _src, OutputArray _dst, int coi)
     if (ocl::isOpenCLActivated() && _src.dims() <= 2 && _dst.isUMat())
     {
         UMat src = _src.getUMat();
-        _dst.create(src.dims, &src.size[0], depth);
+        // NB: fetch the source before (re)allocating the destination so that
+        // in-place operation (_src and _dst referencing the same array) keeps
+        // the multi-channel source alive while dst is reshaped to 1 channel.
+        _dst.createSameSize(_src, depth);
         UMat dst = _dst.getUMat();
         mixChannels(std::vector<UMat>(1, src), std::vector<UMat>(1, dst), ch, 1);
         return;
@@ -437,7 +515,7 @@ void cv::extractChannel(InputArray _src, OutputArray _dst, int coi)
 #endif
 
     Mat src = _src.getMat();
-    _dst.create(src.dims, &src.size[0], depth);
+    _dst.createSameSize(_src, depth);
     Mat dst = _dst.getMat();
 
     CV_IPP_RUN_FAST(ipp_extractChannel(src, dst, coi))

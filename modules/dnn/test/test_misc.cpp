@@ -3,26 +3,122 @@
 // of this distribution and at http://opencv.org/license.html.
 //
 // Copyright (C) 2017, Intel Corporation, all rights reserved.
+// Copyright (C) 2026, Advanced Micro Devices, Inc., all rights reserved.
 // Third party copyrights are property of their respective owners.
 
 #include "test_precomp.hpp"
+#include "npy_blob.hpp"
 #include <opencv2/core/ocl.hpp>
 #include <opencv2/core/opencl/ocl_defs.hpp>
 #include <opencv2/dnn/layer.details.hpp>  // CV_DNN_REGISTER_LAYER_CLASS
+#include <opencv2/dnn/shape_utils.hpp>
+#include <opencv2/core/utils/logger.hpp>
+#include <atomic>
+#include <cstring>
 
 namespace opencv_test { namespace {
+
+TEST(blobRectToImageRect, DNN_PMODE_NULL)
+{
+    Size inputSize(50 + (rand() % 100) / 4 * 4, 50 + (rand() % 100) / 4 * 4);
+    Size imgSize(200 + (rand() % 100) / 4 * 4, 200 + (rand() % 100) / 4 * 4);
+    Rect rBlob(inputSize.width / 2 - inputSize.width / 4, inputSize.height / 2 - inputSize.height / 4, inputSize.width / 2, inputSize.height / 2);
+    Image2BlobParams paramNet;
+    paramNet.scalefactor = Scalar::all(1.f);
+    paramNet.size = inputSize;
+    paramNet.ddepth = CV_32F;
+    paramNet.mean = Scalar();
+    paramNet.swapRB = false;
+    paramNet.datalayout = DNN_LAYOUT_NHWC;
+    paramNet.paddingmode = DNN_PMODE_NULL;
+    Rect rOri = paramNet.blobRectToImageRect(rBlob, imgSize);
+    Rect rImg = Rect(rBlob.x * (float)imgSize.width / inputSize.width, rBlob.y * (float)imgSize.height / inputSize.height,
+        rBlob.width * (float)imgSize.width / inputSize.width, rBlob.height * (float)imgSize.height / inputSize.height);
+    ASSERT_EQ(rImg, rOri);
+}
+
+TEST(blobRectToImageRect, DNN_PMODE_CROP_CENTER)
+{
+    Size inputSize(50 + (rand() % 100) / 4 * 4, 50 + (rand() % 100) / 4 * 4);
+    Size imgSize(200 + (rand() % 100) / 4 * 4, 200 + (rand() % 100) / 4 * 4);
+    Rect rBlob(inputSize.width / 2 - inputSize.width / 4, inputSize.height / 2 - inputSize.height / 4, inputSize.width / 2, inputSize.height / 2);
+    Image2BlobParams paramNet;
+    paramNet.scalefactor = Scalar::all(1.f);
+    paramNet.size = inputSize;
+    paramNet.ddepth = CV_32F;
+    paramNet.mean = Scalar();
+    paramNet.swapRB = false;
+    paramNet.datalayout = DNN_LAYOUT_NHWC;
+    paramNet.paddingmode = DNN_PMODE_CROP_CENTER;
+    Rect rOri = paramNet.blobRectToImageRect(rBlob, imgSize);
+    float resizeFactor = std::max(inputSize.width / (float)imgSize.width,
+        inputSize.height / (float)imgSize.height);
+    Rect rImg = Rect((rBlob.x + 0.5 * (imgSize.width * resizeFactor - inputSize.width)) / resizeFactor, (rBlob.y + 0.5 * (imgSize.height * resizeFactor - inputSize.height)) / resizeFactor,
+        rBlob.width / resizeFactor, rBlob.height / resizeFactor);
+    ASSERT_EQ(rImg, rOri);
+}
+
+TEST(blobRectToImageRect, DNN_PMODE_LETTERBOX)
+{
+    Size inputSize(50 + (rand() % 100) / 4 * 4, 50 + (rand() % 100) / 4 * 4);
+    Size imgSize(200 + (rand() % 100) / 4 * 4, 200 + (rand() % 100) / 4 * 4);
+    Rect rBlob(inputSize.width / 2 - inputSize.width / 4, inputSize.height / 2 - inputSize.height / 4, inputSize.width / 2, inputSize.height / 2);
+    Image2BlobParams paramNet;
+    paramNet.scalefactor = Scalar::all(1.f);
+    paramNet.size = inputSize;
+    paramNet.ddepth = CV_32F;
+    paramNet.mean = Scalar();
+    paramNet.swapRB = false;
+    paramNet.datalayout = DNN_LAYOUT_NHWC;
+    paramNet.paddingmode = DNN_PMODE_LETTERBOX;
+    Rect rOri = paramNet.blobRectToImageRect(rBlob, imgSize);
+    float resizeFactor = std::min(inputSize.width / (float)imgSize.width,
+        inputSize.height / (float)imgSize.height);
+    int rh = int(imgSize.height * resizeFactor);
+    int rw = int(imgSize.width * resizeFactor);
+
+    int top = (inputSize.height - rh) / 2;
+    int left = (inputSize.width - rw) / 2;
+    Rect rImg = Rect((rBlob.x - left) / resizeFactor, (rBlob.y - top) / resizeFactor, rBlob.width / resizeFactor, rBlob.height / resizeFactor);
+    ASSERT_EQ(rImg, rOri);
+}
+
+TEST(blobRectToImageRect, no_resize)
+{
+    Size imgSize(64, 48);
+    Mat img(imgSize, CV_8UC1), img32f;
+    randu(img, 0, 256);
+    img.convertTo(img32f, CV_32F);
+    Rect rBlob(10, 20, 30, 15);
+    const ImagePaddingMode modes[] = { DNN_PMODE_NULL, DNN_PMODE_CROP_CENTER, DNN_PMODE_LETTERBOX };
+    for (ImagePaddingMode mode : modes)
+    {
+        // Blob size equal to the image size, or left empty: no resize, crop or padding is applied
+        for (const Size& size : { imgSize, Size() })
+        {
+            SCOPED_TRACE(cv::format("paddingmode=%d size=%dx%d", (int)mode, size.width, size.height));
+            Image2BlobParams paramNet;
+            paramNet.size = size;
+            paramNet.paddingmode = mode;
+            Mat blob = blobFromImageWithParams(img, paramNet);
+            ASSERT_EQ(0, cvtest::norm(Mat(imgSize, CV_32F, blob.ptr<float>()), img32f, NORM_INF));
+            EXPECT_EQ(rBlob, paramNet.blobRectToImageRect(rBlob, imgSize));
+        }
+    }
+}
+
 
 TEST(blobFromImage_4ch, Regression)
 {
     Mat ch[4];
-    for(int i = 0; i < 4; i++)
-        ch[i] = Mat::ones(10, 10, CV_8U)*i;
+    for (int i = 0; i < 4; i++)
+        ch[i] = Mat::ones(10, 10, CV_8U) * i;
 
     Mat img;
     merge(ch, 4, img);
     Mat blob = dnn::blobFromImage(img, 1., Size(), Scalar(), false, false);
 
-    for(int i = 0; i < 4; i++)
+    for (int i = 0; i < 4; i++)
     {
         ch[i] = Mat(img.rows, img.cols, CV_32F, blob.ptr(0, i));
         ASSERT_DOUBLE_EQ(cvtest::norm(ch[i], cv::NORM_INF), i);
@@ -31,13 +127,220 @@ TEST(blobFromImage_4ch, Regression)
 
 TEST(blobFromImage, allocated)
 {
-    int size[] = {1, 3, 4, 5};
+    int size[] = { 1, 3, 4, 5 };
     Mat img(size[2], size[3], CV_32FC(size[1]));
     Mat blob(4, size, CV_32F);
     void* blobData = blob.data;
     dnn::blobFromImage(img, blob, 1.0 / 255, Size(), Scalar(), false, false);
     ASSERT_EQ(blobData, blob.data);
 }
+
+// depth, channels, swapRB, blob depth.
+typedef testing::TestWithParam<tuple<int, int, bool, int> > blobFromImage_NCHW_SIMD;
+
+// Non-contiguous image (ROI with odd width) to exercise SIMD tails and row strides.
+static void testBlobFromImageNCHW(int depth, int nch, bool swapRB, int ddepth, int rows, int cols)
+{
+    const Scalar mean = ddepth == CV_32F ? Scalar(1.25, 2.5, 3.75, 5.0) : Scalar();
+    const Scalar scale = ddepth == CV_32F ? Scalar(0.5, 0.25, 0.125, 0.0625) : Scalar::all(1.0);
+
+    Mat storage(rows + 2, cols + 3, CV_MAKETYPE(depth, nch));
+    randu(storage, depth == CV_8U ? Scalar::all(0) : Scalar::all(-10),
+                   depth == CV_8U ? Scalar::all(255) : Scalar::all(10));
+    Mat image = storage(Rect(1, 1, cols, rows));
+
+    Image2BlobParams param(scale, Size(), mean, swapRB, ddepth, DNN_LAYOUT_NCHW);
+    Mat blob = blobFromImageWithParams(image, param);
+
+    ASSERT_EQ(4, blob.dims);
+    ASSERT_EQ(nch, blob.size[1]);
+    ASSERT_EQ(ddepth, blob.depth());
+    for (int c = 0; c < nch; ++c)
+    {
+        const int srcChannel = swapRB && nch > 2 ? (c == 0 ? 2 : (c == 2 ? 0 : c)) : c;
+        for (int y = 0; y < rows; ++y)
+        {
+            for (int x = 0; x < cols; ++x)
+            {
+                const float value = depth == CV_8U
+                        ? (float)image.ptr<uchar>(y)[x * nch + srcChannel]
+                        : image.ptr<float>(y)[x * nch + srcChannel];
+                if (ddepth == CV_32F)
+                {
+                    const float expected = (value - (float)mean[c]) * (float)scale[c];
+                    ASSERT_FLOAT_EQ(expected, blob.ptr<float>(0, c)[y * cols + x])
+                            << "c=" << c << " y=" << y << " x=" << x;
+                }
+                else
+                {
+                    ASSERT_EQ((uchar)value, blob.ptr<uchar>(0, c)[y * cols + x])
+                            << "c=" << c << " y=" << y << " x=" << x;
+                }
+            }
+        }
+    }
+}
+
+TEST_P(blobFromImage_NCHW_SIMD, TailsAndStrides)
+{
+    testBlobFromImageNCHW(get<0>(GetParam()), get<1>(GetParam()), get<2>(GetParam()),
+                          get<3>(GetParam()), 5, 67);
+}
+
+// Large enough to be split into several parallel stripes.
+TEST_P(blobFromImage_NCHW_SIMD, ParallelStripes)
+{
+    testBlobFromImageNCHW(get<0>(GetParam()), get<1>(GetParam()), get<2>(GetParam()),
+                          get<3>(GetParam()), 257, 389);
+}
+
+INSTANTIATE_TEST_CASE_P(/**/, blobFromImage_NCHW_SIMD,
+    testing::Values(
+        make_tuple(CV_8U, 1, false, CV_32F),
+        make_tuple(CV_8U, 1, true, CV_32F),
+        make_tuple(CV_8U, 3, false, CV_32F),
+        make_tuple(CV_8U, 3, true, CV_32F),
+        make_tuple(CV_8U, 4, false, CV_32F),
+        make_tuple(CV_8U, 4, true, CV_32F),
+        make_tuple(CV_32F, 1, false, CV_32F),
+        make_tuple(CV_32F, 1, true, CV_32F),
+        make_tuple(CV_32F, 3, false, CV_32F),
+        make_tuple(CV_32F, 3, true, CV_32F),
+        make_tuple(CV_32F, 4, false, CV_32F),
+        make_tuple(CV_32F, 4, true, CV_32F),
+        make_tuple(CV_8U, 1, false, CV_8U),
+        make_tuple(CV_8U, 1, true, CV_8U),
+        make_tuple(CV_8U, 3, false, CV_8U),
+        make_tuple(CV_8U, 3, true, CV_8U),
+        make_tuple(CV_8U, 4, false, CV_8U),
+        make_tuple(CV_8U, 4, true, CV_8U)
+    )
+);
+
+// Default mean/scale must reproduce the input values exactly (no normalization shortcut needed).
+typedef testing::TestWithParam<tuple<int, int> > blobFromImage_NCHW_Default;
+
+TEST_P(blobFromImage_NCHW_Default, ExactCopy)
+{
+    const int depth = get<0>(GetParam());
+    const int nch = get<1>(GetParam());
+    const int rows = 5, cols = 67;
+
+    Mat image(rows, cols, CV_MAKETYPE(depth, nch));
+    randu(image, depth == CV_8U ? Scalar::all(0) : Scalar::all(-10),
+                 depth == CV_8U ? Scalar::all(255) : Scalar::all(10));
+
+    Mat blob = blobFromImage(image);
+
+    ASSERT_EQ(CV_32F, blob.depth());
+    std::vector<Mat> planes;
+    split(image, planes);
+    for (int c = 0; c < nch; ++c)
+    {
+        Mat plane(rows, cols, CV_32F, blob.ptr<float>(0, c));
+        Mat expected;
+        planes[c].convertTo(expected, CV_32F);
+        EXPECT_EQ(0, cvtest::norm(plane, expected, NORM_INF)) << "c=" << c;
+    }
+}
+
+INSTANTIATE_TEST_CASE_P(/**/, blobFromImage_NCHW_Default,
+    testing::Combine(testing::Values(CV_8U, CV_32F), testing::Values(1, 3, 4)));
+
+// Depths without a dedicated SIMD kernel go through the generic packing path; it must produce
+// the same layout and normalization as the SIMD ones, also across parallel stripes and batches.
+typedef testing::TestWithParam<tuple<int, int, bool, int> > blobFromImages_GenericDepth;
+
+TEST_P(blobFromImages_GenericDepth, MatchesReference)
+{
+    const int depth = get<0>(GetParam());
+    const int nch = get<1>(GetParam());
+    const bool swapRB = get<2>(GetParam());
+    const int ddepth = get<3>(GetParam());
+    const Scalar mean = ddepth == CV_32F ? Scalar(1.25, 2.5, 3.75, 5.0) : Scalar();
+    const Scalar scale = ddepth == CV_32F ? Scalar(0.5, 0.25, 0.125, 0.0625) : Scalar::all(1.0);
+    const int rows = 131, cols = 67;
+
+    std::vector<Mat> images;
+    for (int k = 0; k < 3; ++k)
+    {
+        // Odd-sized ROI of a larger buffer: non-continuous rows.
+        // Integral values so that 8U blobs are exact for every input depth.
+        Mat ints(rows + 2, cols + 3, CV_MAKETYPE(CV_32S, nch)), storage;
+        randu(ints, Scalar::all(0), Scalar::all(100));
+        ints.convertTo(storage, CV_MAKETYPE(depth, nch));
+        images.push_back(storage(Rect(1, 1, cols, rows)));
+    }
+
+    Image2BlobParams param(scale, Size(), mean, swapRB, ddepth, DNN_LAYOUT_NCHW);
+    Mat blob = blobFromImagesWithParams(images, param);
+
+    ASSERT_EQ(4, blob.dims);
+    ASSERT_EQ((int)images.size(), blob.size[0]);
+    ASSERT_EQ(nch, blob.size[1]);
+    ASSERT_EQ(ddepth, blob.depth());
+
+    for (int k = 0; k < (int)images.size(); ++k)
+    {
+        std::vector<Mat> planes;
+        split(images[k], planes);
+        for (int c = 0; c < nch; ++c)
+        {
+            const int srcChannel = swapRB && nch > 2 ? (c == 0 ? 2 : (c == 2 ? 0 : c)) : c;
+            Mat expected;
+            planes[srcChannel].convertTo(expected, CV_32F);
+            expected = (expected - mean[c]) * scale[c];
+            expected.convertTo(expected, ddepth);
+            Mat plane(rows, cols, ddepth, blob.ptr(k, c));
+            EXPECT_EQ(0, cvtest::norm(plane, expected, NORM_INF)) << "k=" << k << " c=" << c;
+        }
+    }
+}
+
+INSTANTIATE_TEST_CASE_P(/**/, blobFromImages_GenericDepth,
+    testing::Combine(testing::Values(CV_8S, CV_16U, CV_16S, CV_32S, CV_64F),
+                     testing::Values(1, 3, 4), testing::Values(false, true),
+                     testing::Values(CV_32F, CV_8U)));
+
+// A batch is one parallel range over all rows of all images, so stripes can cross image
+// boundaries. Each image of the batch must match the single-image result exactly.
+typedef testing::TestWithParam<tuple<int, int, bool, int> > blobFromImages_CrossBoundary;
+
+TEST_P(blobFromImages_CrossBoundary, MatchesSingleImage)
+{
+    const int depth = get<0>(GetParam());
+    const int nch = get<1>(GetParam());
+    const bool swapRB = get<2>(GetParam());
+    const int ddepth = get<3>(GetParam());
+    const Scalar mean = ddepth == CV_32F ? Scalar(1.25, 2.5, 3.75, 5.0) : Scalar();
+    const Scalar scale = ddepth == CV_32F ? Scalar(0.5, 0.25, 0.125, 0.0625) : Scalar::all(1.0);
+    // Equal sizes are required within a batch. 3 x 257 x 389 gives several stripes, and
+    // 257 rows per image is not a multiple of the stripe height, so stripes cross boundaries.
+    std::vector<Mat> images;
+    for (int k = 0; k < 3; ++k)
+    {
+        Mat img(257, 389, CV_MAKETYPE(depth, nch));
+        randu(img, depth == CV_8U ? Scalar::all(0) : Scalar::all(-10),
+                   depth == CV_8U ? Scalar::all(255) : Scalar::all(10));
+        images.push_back(img);
+    }
+
+    Image2BlobParams param(scale, Size(), mean, swapRB, ddepth, DNN_LAYOUT_NCHW);
+    Mat batch = blobFromImagesWithParams(images, param);
+    ASSERT_EQ((int)images.size(), batch.size[0]);
+
+    const size_t imageBytes = (size_t)nch * batch.size[2] * batch.size[3] * batch.elemSize1();
+    for (size_t k = 0; k < images.size(); ++k)
+    {
+        Mat single = blobFromImageWithParams(images[k], param);
+        ASSERT_EQ(0, memcmp(single.data, batch.data + k * imageBytes, imageBytes))
+            << "image " << k << " (" << images[k].rows << " rows)";
+    }
+}
+
+INSTANTIATE_TEST_CASE_P(/**/, blobFromImages_CrossBoundary,
+    testing::Combine(testing::Values(CV_8U, CV_32F), testing::Values(1, 3, 4),
+                     testing::Values(false, true), testing::Values(CV_32F, CV_8U)));
 
 TEST(imagesFromBlob, Regression)
 {
@@ -63,30 +366,130 @@ TEST(imagesFromBlob, Regression)
     }
 }
 
+TEST(blobFromImageWithParams_4ch, NHWC_scalar_scale)
+{
+    Mat img(10, 10, CV_8UC4, cv::Scalar(0, 1, 2, 3));
+    std::vector<double> factorVec = { 0.1, 0.2, 0.3, 0.4 };
+
+    Scalar scalefactor(factorVec[0], factorVec[1], factorVec[2], factorVec[3]);
+
+    Image2BlobParams param;
+    param.scalefactor = scalefactor;
+    param.datalayout = DNN_LAYOUT_NHWC;
+    Mat blob = dnn::blobFromImageWithParams(img, param); // [1, 10, 10, 4]
+
+    float* blobPtr = blob.ptr<float>(0);
+    std::vector<float> targetVec = { (float)factorVec[0] * 0, (float)factorVec[1] * 1, (float)factorVec[2] * 2, (float)factorVec[3] * 3 }; // Target Value.
+    for (int hi = 0; hi < 10; hi++)
+    {
+        for (int wi = 0; wi < 10; wi++)
+        {
+            float* hwPtr = blobPtr + hi * 10 * 4 + wi * 4;
+
+            // Check equal
+            EXPECT_NEAR(hwPtr[0], targetVec[0], 1e-5);
+            EXPECT_NEAR(hwPtr[1], targetVec[1], 1e-5);
+            EXPECT_NEAR(hwPtr[2], targetVec[2], 1e-5);
+            EXPECT_NEAR(hwPtr[3], targetVec[3], 1e-5);
+        }
+    }
+}
+
+TEST(blobFromImageWithParams_CustomPadding, letter_box)
+{
+    Mat img(40, 20, CV_8UC4, Scalar(0, 1, 2, 3));
+
+    // Custom padding value that you have added
+    Scalar customPaddingValue(5, 6, 7, 8); // Example padding value
+
+    Size targetSize(20, 20);
+
+    Mat targetImg = img.clone();
+
+    cv::copyMakeBorder(
+        targetImg, targetImg, 0, 0,
+        targetSize.width / 2,
+        targetSize.width / 2,
+        BORDER_CONSTANT,
+        customPaddingValue);
+
+    // Set up Image2BlobParams with your new functionality
+    Image2BlobParams param;
+    param.size = targetSize;
+    param.paddingmode = DNN_PMODE_LETTERBOX;
+    param.borderValue = customPaddingValue; // Use your new feature here
+
+    // Create blob with custom padding
+    Mat blob = dnn::blobFromImageWithParams(img, param);
+
+    // Create target blob for comparison
+    Mat targetBlob = dnn::blobFromImage(targetImg, 1.0, targetSize);
+
+    EXPECT_EQ(0, cvtest::norm(targetBlob, blob, NORM_INF));
+}
+
+TEST(blobFromImageWithParams_4ch, letter_box)
+{
+    Mat img(40, 20, CV_8UC4, cv::Scalar(0, 1, 2, 3));
+
+    // Construct target mat.
+    Mat targetCh[4];
+    // The letterbox will add zero at the left and right of output blob.
+    // After the letterbox, every row data would have same value showing as valVec.
+    std::vector<uint8_t> valVec = { 0,0,0,0,0, 1,1,1,1,1,1,1,1,1,1, 0,0,0,0,0 };
+    Mat rowM(1, 20, CV_8UC1, valVec.data());
+
+    for (int i = 0; i < 4; i++)
+    {
+        targetCh[i] = rowM * i;
+    }
+
+    Mat targetImg;
+    merge(targetCh, 4, targetImg);
+    Size targeSize(20, 20);
+
+    Image2BlobParams param;
+    param.size = targeSize;
+    param.paddingmode = DNN_PMODE_LETTERBOX;
+    Mat blob = dnn::blobFromImageWithParams(img, param);
+    Mat targetBlob = dnn::blobFromImage(targetImg, 1.0, targeSize); // only convert data from uint8 to float32.
+    EXPECT_EQ(0, cvtest::norm(targetBlob, blob, NORM_INF));
+}
+
+TEST(blobFromImagesWithParams_4ch, multi_image)
+{
+    Mat img(10, 10, CV_8UC4, cv::Scalar(0, 1, 2, 3));
+    Scalar scalefactor(0.1, 0.2, 0.3, 0.4);
+
+    Image2BlobParams param;
+    param.scalefactor = scalefactor;
+    param.datalayout = DNN_LAYOUT_NHWC;
+
+    Mat blobs = blobFromImagesWithParams(std::vector<Mat> { img, 2 * img }, param);
+    vector<Range> ranges;
+    ranges.push_back(Range(0, 1));
+    ranges.push_back(Range(0, blobs.size[1]));
+    ranges.push_back(Range(0, blobs.size[2]));
+    ranges.push_back(Range(0, blobs.size[3]));
+    Mat blob0 = blobs(ranges);
+    ranges[0] = Range(1, 2);
+    Mat blob1 = blobs(ranges);
+
+    EXPECT_EQ(0, cvtest::norm(2 * blob0, blob1, NORM_INF));
+}
+
 TEST(readNet, Regression)
 {
-    Net net = readNet(findDataFile("dnn/squeezenet_v1.1.prototxt"),
-                      findDataFile("dnn/squeezenet_v1.1.caffemodel", false));
+    Net net = readNet(findDataFile("dnn/onnx/models/squeezenet.onnx", false));
     EXPECT_FALSE(net.empty());
-    net = readNet(findDataFile("dnn/opencv_face_detector.caffemodel", false),
-                  findDataFile("dnn/opencv_face_detector.prototxt"));
-    EXPECT_FALSE(net.empty());
-    net = readNet(findDataFile("dnn/openface_nn4.small2.v1.t7", false));
-    EXPECT_FALSE(net.empty());
-    net = readNet(findDataFile("dnn/tiny-yolo-voc.cfg"),
-                  findDataFile("dnn/tiny-yolo-voc.weights", false));
-    EXPECT_FALSE(net.empty());
-    net = readNet(findDataFile("dnn/ssd_mobilenet_v1_coco.pbtxt"),
-                  findDataFile("dnn/ssd_mobilenet_v1_coco.pb", false));
+    net = readNet(findDataFile("dnn/onnx/models/ssd_mobilenet_v1_coco.onnx", false));
     EXPECT_FALSE(net.empty());
 }
 
 TEST(readNet, do_not_call_setInput)  // https://github.com/opencv/opencv/issues/16618
 {
     // 1. load network
-    const string proto = findDataFile("dnn/squeezenet_v1.1.prototxt");
-    const string model = findDataFile("dnn/squeezenet_v1.1.caffemodel", false);
-    Net net = readNetFromCaffe(proto, model);
+    Net net = readNet(findDataFile("dnn/onnx/models/squeezenet.onnx", false));
 
     // 2. mistake: no inputs are specified through .setInput()
 
@@ -153,10 +556,7 @@ TEST_P(dump, Regression)
 {
     const int backend  = get<0>(GetParam());
     const int target   = get<1>(GetParam());
-    Net net = readNet(findDataFile("dnn/squeezenet_v1.1.prototxt"),
-                      findDataFile("dnn/squeezenet_v1.1.caffemodel", false));
-
-    ASSERT_EQ(net.getLayerInputs(net.getLayerId("fire2/concat")).size(), 2);
+    Net net = readNet(findDataFile("dnn/onnx/models/squeezenet.onnx", false));
 
     int size[] = {1, 3, 227, 227};
     Mat input = cv::Mat::ones(4, size, CV_32F);
@@ -277,7 +677,7 @@ TEST_P(setInput, normalization)
 INSTANTIATE_TEST_CASE_P(/**/, setInput, Combine(
   Values(1.0f, 1.0 / 127.5),
   Values(Vec3f(), Vec3f(50, 50, 50), Vec3f(10, 50, 140)),
-  Values(CV_32F, CV_8U),
+  Values(CV_32F),
   dnnBackendsAndTargets()
 ));
 
@@ -404,20 +804,17 @@ INSTANTIATE_TEST_CASE_P(/**/, DeprecatedForward, dnnBackendsAndTargets());
 
 TEST(Net, forwardAndRetrieve)
 {
-    std::string prototxt =
-        "input: \"data\"\n"
-        "layer {\n"
-        "  name: \"testLayer\"\n"
-        "  type: \"Slice\"\n"
-        "  bottom: \"data\"\n"
-        "  top: \"firstCopy\"\n"
-        "  top: \"secondCopy\"\n"
-        "  slice_param {\n"
-        "    axis: 0\n"
-        "    slice_point: 2\n"
-        "  }\n"
-        "}";
-    Net net = readNetFromCaffe(&prototxt[0], prototxt.size());
+    LayerParams lpSlice;
+    lpSlice.name = "testLayer";
+    lpSlice.type = "Slice";
+    lpSlice.set("axis", 0);
+    Mat slicePoint = Mat_<int>({1, 1}, {2});
+    lpSlice.set("slice_point", DictValue::arrayInt<int*>((int*)slicePoint.data, 1));
+
+    Net net;
+    int sliceId = net.addLayer(lpSlice.name, lpSlice.type, lpSlice);
+    net.connect(0, 0, sliceId, 0);
+
     net.setPreferableBackend(DNN_BACKEND_OPENCV);
 
     Mat inp(4, 5, CV_32F);
@@ -428,12 +825,116 @@ TEST(Net, forwardAndRetrieve)
     outNames.push_back("testLayer");
     std::vector<std::vector<Mat> > outBlobs;
 
-    net.forward(outBlobs, outNames);
+    if (net.getMainGraph())
+    {
+        // Issue: https://github.com/opencv/opencv/issues/26349
+        outBlobs.push_back({});
+        net.forward(outBlobs[0]);
+    }
+    else
+        net.forward(outBlobs, outNames);
 
     EXPECT_EQ(outBlobs.size(), 1);
     EXPECT_EQ(outBlobs[0].size(), 2);
     normAssert(outBlobs[0][0], inp.rowRange(0, 2), "first part");
     normAssert(outBlobs[0][1], inp.rowRange(2, 4), "second part");
+}
+
+static void testForwardOutputsArePrivate(EngineType engine)
+{
+    Net net = readNetFromONNX(findDataFile("dnn/onnx/models/top_k.onnx"), engine);
+    Mat inp = readTensorFromONNX(findDataFile("dnn/onnx/data/input_top_k.pb"));
+    const std::vector<String> names = {"values", "indices"};
+
+    net.setInput(inp);
+    std::vector<Mat> first, ref;
+    net.forward(first, names);
+    for (const Mat& m : first) ref.push_back(m.clone());
+
+    // a later forward() must not overwrite earlier results
+    Mat inp2;
+    inp.convertTo(inp2, -1, -1.0);
+    net.setInput(inp2);
+    std::vector<Mat> second;
+    net.forward(second, names);
+    EXPECT_GT(cvtest::norm(ref[0], second[0], NORM_INF), 0);
+    for (size_t i = 0; i < ref.size(); i++)
+        normAssert(ref[i], first[i]);
+
+    // a preallocated buffer of matching size and type is filled in place
+    std::vector<Mat> prealloc(1, ref[0].clone());
+    const void* data0 = prealloc[0].data;
+    net.forward(prealloc, std::vector<String>(1, names[0]));
+    EXPECT_EQ(data0, (const void*)prealloc[0].data);
+    normAssert(second[0], prealloc[0]);
+
+    // the same output requested twice gets two buffers
+    std::vector<Mat> dup;
+    net.forward(dup, std::vector<String>(2, names[0]));
+    ASSERT_EQ(dup.size(), 2u);
+    EXPECT_NE((const void*)dup[0].data, (const void*)dup[1].data);
+    normAssert(dup[0], dup[1]);
+}
+
+typedef testing::TestWithParam<EngineType> Net_ForwardOutputsArePrivate;
+TEST_P(Net_ForwardOutputsArePrivate, Accuracy)
+{
+    testForwardOutputsArePrivate(GetParam());
+}
+static std::vector<EngineType> forwardOutputsEngines()
+{
+    std::vector<EngineType> engines = {ENGINE_OPENCV};
+#ifdef HAVE_ONNXRUNTIME
+    engines.push_back(ENGINE_ORT);
+#endif
+    return engines;
+}
+INSTANTIATE_TEST_CASE_P(/**/, Net_ForwardOutputsArePrivate, testing::ValuesIn(forwardOutputsEngines()));
+
+static std::atomic<int> unsupportedTargetWarnings(0);
+static void countUnsupportedTargetWarnings(cv::utils::logging::LogLevel level, const char*, const char*, int,
+                                           const char*, const char* message)
+{
+    if (level == cv::utils::logging::LOG_LEVEL_WARNING && message &&
+        std::strstr(message, "Targets are not supported by the new graph engine"))
+        unsupportedTargetWarnings++;
+}
+
+struct UnsupportedTargetWarningCounter
+{
+    cv::utils::logging::LogLevel prevLevel;
+    UnsupportedTargetWarningCounter()
+    {
+        prevLevel = cv::utils::logging::setLogLevel(cv::utils::logging::LOG_LEVEL_WARNING);
+        unsupportedTargetWarnings = 0;
+        cv::utils::logging::internal::replaceWriteLogMessageEx(countUnsupportedTargetWarnings);
+    }
+    ~UnsupportedTargetWarningCounter()
+    {
+        cv::utils::logging::internal::replaceWriteLogMessageEx(nullptr);
+        cv::utils::logging::setLogLevel(prevLevel);
+    }
+};
+
+// https://github.com/opencv/opencv/issues/30806
+TEST(Net, setPreferableTarget_CPU_no_warning_new_engine)
+{
+    if (static_cast<EngineType>(cv::utils::getConfigurationParameterSizeT(
+            "OPENCV_FORCE_DNN_ENGINE", ENGINE_AUTO)) == ENGINE_ORT)
+        throw SkipTestException("Test requires OpenCV new graph engine (not ENGINE_ORT)");
+
+    Net net = readNetFromONNX(findDataFile("dnn/onnx/models/top_k.onnx"), ENGINE_OPENCV);
+    ASSERT_FALSE(net.getMainGraph().empty());
+
+    UnsupportedTargetWarningCounter counter;
+
+    net.setPreferableTarget(DNN_TARGET_CPU);
+    net.setPreferableTarget(DNN_TARGET_CPU);
+    EXPECT_EQ(0, unsupportedTargetWarnings.load());
+
+    // non-CPU, non-CUDA targets are still reported as unsupported
+    net.setPreferableTarget(DNN_TARGET_OPENCL);
+    EXPECT_EQ(1, unsupportedTargetWarnings.load());
 }
 
 #ifdef HAVE_INF_ENGINE
@@ -661,7 +1162,7 @@ TEST_P(Async, create_layer_pipeline_set_and_forward_all)
 }
 
 INSTANTIATE_TEST_CASE_P(/**/, Async, Combine(
-    Values(CV_32F, CV_8U),
+    Values(CV_32F),
     dnnBackendsAndTargetsIE()
 ));
 
@@ -792,6 +1293,35 @@ TEST_P(Test_Model_Optimizer, flexible_inputs)
     normAssert(ref, out, 0, 0);
 }
 
+TEST_P(Test_Model_Optimizer, readONNX)
+{
+    const Backend backendId = get<0>(GetParam());
+    const Target targetId = get<1>(GetParam());
+
+    ASSERT_EQ(DNN_BACKEND_INFERENCE_ENGINE_NGRAPH, backendId);
+
+    const std::string& model = findDataFile("dnn/onnx/models/convolution.onnx");
+
+    std::vector<Net> nets = {
+        // Old API
+        readNetFromModelOptimizer(model, ""),
+        readNet("", model, "dldt"),
+        // New API
+        readNetFromModelOptimizer(model),
+        readNet(model, "", "openvino")
+    };
+
+    Mat inp = blobFromNPY(findDataFile("dnn/onnx/data/input_convolution.npy"));
+    Mat ref = blobFromNPY(findDataFile("dnn/onnx/data/output_convolution.npy"));
+
+    for (int i = 0; i < nets.size(); ++i) {
+        nets[i].setPreferableTarget(targetId);
+        nets[i].setInput(inp);
+        Mat out = nets[i].forward();
+        normAssert(out, ref, format("Index: %d", i).c_str());
+    }
+}
+
 INSTANTIATE_TEST_CASE_P(/**/, Test_Model_Optimizer,
     dnnBackendsAndTargetsIE()
 );
@@ -827,14 +1357,10 @@ TEST_P(Test_two_inputs, basic)
     randu(firstInp, 0, 100);
     randu(secondInp, 0, 100);
 
-#ifndef CV_CXX11
     std::vector<String> input_names;
     input_names.push_back("data");
     input_names.push_back("second_input");
     net.setInputsNames(input_names);
-#else
-    net.setInputsNames({"data", "second_input"});
-#endif
     net.setInput(firstInp, "data", kScale);
     net.setInput(secondInp, "second_input", kScaleInv);
     net.setPreferableBackend(backendId);
@@ -860,9 +1386,17 @@ TEST_P(Test_two_inputs, basic)
 }
 
 INSTANTIATE_TEST_CASE_P(/*nothing*/, Test_two_inputs, Combine(
-    Values(CV_32F, CV_8U),
-    Values(CV_32F, CV_8U),
+    Values(CV_32F),
+    Values(CV_32F),
     dnnBackendsAndTargets()
 ));
+
+TEST(Net, ShapeUtils_total_no_int32_overflow)
+{
+    cv::MatShape shape = cv::dnn::shape(1920, 1478656);
+
+    size_t t = cv::dnn::total(shape);
+    EXPECT_EQ(t, 2839019520llu);
+}
 
 }} // namespace

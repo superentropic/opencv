@@ -12,7 +12,7 @@
 
 #if defined(_WIN32)
 #include <windows.h>
-#elif defined(__linux__) || defined(__APPLE__) || defined(__OpenBSD__) || defined(__FreeBSD__) || defined(__HAIKU__) || defined(__GLIBC__)
+#elif defined(__linux__) || defined(__APPLE__) || defined(__OpenBSD__) || defined(__FreeBSD__) || defined(__HAIKU__) || defined(__GLIBC__) || defined(__EMSCRIPTEN__) || defined(__CYGWIN__)
 #include <dlfcn.h>
 #endif
 
@@ -24,7 +24,7 @@ typedef wchar_t FileSystemChar_t;
 typedef std::wstring FileSystemPath_t;
 
 // TODO wchar_t <=> UTF-8
-static inline
+inline
 FileSystemPath_t toFileSystemPath(const std::string& p)
 {
     FileSystemPath_t result;
@@ -35,7 +35,7 @@ FileSystemPath_t toFileSystemPath(const std::string& p)
 }
 
 // TODO wchar_t <=> UTF-8
-static inline
+inline
 std::string toPrintablePath(const FileSystemPath_t& p)
 {
     std::string result;
@@ -55,22 +55,22 @@ typedef void* LibHandle_t;
 typedef char FileSystemChar_t;
 typedef std::string FileSystemPath_t;
 
-static inline FileSystemPath_t toFileSystemPath(const std::string& p) { return p; }
-static inline std::string toPrintablePath(const FileSystemPath_t& p) { return p; }
+inline FileSystemPath_t toFileSystemPath(const std::string& p) { return p; }
+inline std::string toPrintablePath(const FileSystemPath_t& p) { return p; }
 #endif
 
 
-static inline
+inline
 void* getSymbol_(LibHandle_t h, const char* symbolName)
 {
 #if defined(_WIN32)
     return (void*)GetProcAddress(h, symbolName);
-#elif defined(__linux__) || defined(__APPLE__) || defined(__OpenBSD__) || defined(__FreeBSD__) || defined(__HAIKU__) || defined(__GLIBC__)
+#elif defined(__linux__) || defined(__APPLE__) || defined(__OpenBSD__) || defined(__FreeBSD__) || defined(__HAIKU__) || defined(__GLIBC__) || defined(__EMSCRIPTEN__) || defined(__CYGWIN__)
     return dlsym(h, symbolName);
 #endif
 }
 
-static inline
+inline
 LibHandle_t libraryLoad_(const FileSystemPath_t& filename)
 {
 #if defined(_WIN32)
@@ -79,24 +79,24 @@ LibHandle_t libraryLoad_(const FileSystemPath_t& filename)
 # else
     return LoadLibraryW(filename.c_str());
 #endif
-#elif defined(__linux__) || defined(__APPLE__) || defined(__OpenBSD__) || defined(__FreeBSD__) || defined(__HAIKU__) || defined(__GLIBC__)
+#elif defined(__linux__) || defined(__APPLE__) || defined(__OpenBSD__) || defined(__FreeBSD__) || defined(__HAIKU__) || defined(__GLIBC__) || defined(__EMSCRIPTEN__) || defined(__CYGWIN__)
     void* handle = dlopen(filename.c_str(), RTLD_NOW);
     CV_LOG_IF_DEBUG(NULL, !handle, "dlopen() error: " << dlerror());
     return handle;
 #endif
 }
 
-static inline
+inline
 void libraryRelease_(LibHandle_t h)
 {
 #if defined(_WIN32)
     FreeLibrary(h);
-#elif defined(__linux__) || defined(__APPLE__) || defined(__OpenBSD__) || defined(__FreeBSD__) || defined(__HAIKU__) || defined(__GLIBC__)
+#elif defined(__linux__) || defined(__APPLE__) || defined(__OpenBSD__) || defined(__FreeBSD__) || defined(__HAIKU__) || defined(__GLIBC__) || defined(__EMSCRIPTEN__) || defined(__CYGWIN__)
     dlclose(h);
 #endif
 }
 
-static inline
+inline
 std::string libraryPrefix()
 {
 #if defined(_WIN32)
@@ -105,7 +105,7 @@ std::string libraryPrefix()
     return "lib";
 #endif
 }
-static inline
+inline
 std::string librarySuffix()
 {
 #if defined(_WIN32)

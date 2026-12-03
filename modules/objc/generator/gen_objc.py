@@ -1,10 +1,9 @@
-#!/usr/bin/env python
+#!/usr/bin/env python3
 
 from __future__ import print_function, unicode_literals
 import sys, re, os.path, errno, fnmatch
 import json
 import logging
-import codecs
 import io
 from shutil import copyfile
 from pprint import pformat
@@ -99,6 +98,9 @@ method_dict = {
     ("Mat", "ones") : "+ones:cols:type:",
     ("Mat", "dot") : "-dot:"
 }
+
+enum_value_lookup = {}
+enums = set()
 
 modules = []
 
@@ -295,7 +297,7 @@ class ClassInfo(GeneralInfo):
         self.member_classes = [] # Only relevant for modules
         self.member_enums = [] # Only relevant for modules
         if decl[1]:
-            self.base = re.sub(r"^.*:", "", decl[1].split(",")[0]).strip().replace(self.objc_name, "")
+            self.base = re.sub(r"^.*:", "", decl[1].split(",")[0]).strip()
             if self.base:
                 self.is_base_class = False
                 self.native_ptr_name = "nativePtr" + self.objc_name
@@ -482,6 +484,7 @@ class FuncInfo(GeneralInfo):
             self.objc_name = "getelem"
         if self.namespace in namespaces_dict:
             self.objc_name = '%s_%s' % (namespaces_dict[self.namespace], self.objc_name)
+            self.swift_name = '%s_%s' % (namespaces_dict[self.namespace], self.swift_name)
         for m in decl[2]:
             if m.startswith("="):
                 self.objc_name = m[1:]
@@ -588,8 +591,18 @@ def get_swift_type(ctype):
             swift_type = "[[" + swift_type + "]]"
     return swift_type
 
+SWIFT_KEYWORDS = {
+    "as", "break", "case", "catch", "class", "continue", "default", "defer", "deinit", "do", "else", "enum",
+    "extension", "fallthrough", "false", "for", "func", "guard", "if", "import", "in", "init", "inout", "is",
+    "let", "nil", "operator", "private", "protocol", "public", "repeat", "rethrows", "return", "self", "static",
+    "struct", "subscript", "super", "switch", "throw", "throws", "true", "try", "typealias", "var", "where", "while"
+}
+
+def swift_identifier(name):
+    return "`" + name + "`" if name in SWIFT_KEYWORDS else name
+
 def build_swift_extension_decl(name, args, constructor, static, ret_type):
-    extension_decl = "@nonobjc " + ("class " if static else "") + (("func " + name) if not constructor else "convenience init") + "("
+    extension_decl = "@nonobjc " + ("class " if static else "") + (("func " + swift_identifier(name)) if not constructor else "convenience init") + "("
     swift_args = []
     for a in args:
         if a.ctype not in type_dict:
@@ -647,7 +660,7 @@ def build_swift_signature(args):
     return swift_signature
 
 def build_unrefined_call(name, args, constructor, static, classname, has_ret):
-    swift_refine_call = ("let ret = " if has_ret and not constructor else "") + ((make_objcname(classname) + ".") if static else "") + (name if not constructor else "self.init")
+    swift_refine_call = ("let ret = " if has_ret and not constructor else "") + ((make_objcname(classname) + ".") if static else "") + (swift_identifier(name) if not constructor else "self.init")
     call_args = []
     for a in args:
         if a.ctype not in type_dict:
@@ -708,12 +721,25 @@ def see_lookup(objc_class, see):
     if (see_class, see_method) in method_dict:
         method = method_dict[(see_class, see_method)]
         if see_class == objc_class:
-            return method
+            return "``{}``".format(method[1:])
         else:
-            return ("-" if method[0] == "-" else "") + "[" + see_class + " " + method[1:] + "]"
+            return "``{}/{}``".format(see_class, method[1:])
     else:
         return see
 
+def hash_link(link_text, objc_class, function_name):
+    if link_text == function_name:
+        return "*{}*".format(link_text) # make bold
+    elif link_text in enums:
+        return "``{}``".format(link_text)
+    elif link_text in enum_value_lookup:
+        return "``{}/{}``".format(enum_value_lookup[link_text], link_text)
+    elif (objc_class, link_text) in method_dict:
+        return "``{}/{}``".format(objc_class, link_text)
+    elif ("Core", link_text) in method_dict:
+        return "``Core/{}``".format(link_text)
+    else:
+        return "#{}".format(link_text) # leave as is
 
 class ObjectiveCWrapperGenerator(object):
     def __init__(self):
@@ -831,9 +857,14 @@ class ObjectiveCWrapperGenerator(object):
             objc_type = enumType.rsplit(".", 1)[-1]
             if objc_type in enum_ignore_list:
                 return
-            if constinfo.classname in enum_fix:
+            original_objc_type = objc_type
+            if not constinfo.classname or constinfo.classname == objc_type:
+                module_fix = enum_fix.get(self.Module, {})
+                objc_type = module_fix.get(objc_type, objc_type)
+                objc_type = enum_fix.get(objc_type, objc_type)
+            elif constinfo.classname in enum_fix:
                 objc_type = enum_fix[constinfo.classname].get(objc_type, objc_type)
-            import_module = constinfo.classname if constinfo.classname and constinfo.classname != objc_type else self.Module
+            import_module = constinfo.classname if constinfo.classname and constinfo.classname != original_objc_type else self.Module
             type_dict[ctype] = { "cast_from" : "int",
                                  "cast_to" : get_cname(enumType),
                                  "objc_type" : objc_type,
@@ -886,7 +917,7 @@ class ObjectiveCWrapperGenerator(object):
                 content = f.read()
                 if content == buf:
                     return
-        with codecs.open(path, "w", "utf-8") as f:
+        with open(path, "w", encoding="utf-8") as f:
             f.write(buf)
         updated_files += 1
 
@@ -894,7 +925,8 @@ class ObjectiveCWrapperGenerator(object):
         namespace = self.classes[cname].namespace if cname in self.classes else "cv"
         return namespace.replace(".", "::") + "::"
 
-    def gen(self, srcfiles, module, output_path, output_objc_path, common_headers, manual_classes):
+    def gen(self, srcfiles, module, output_path, output_objc_path,
+            common_headers, manual_classes, preprocessor_definitions=None):
         self.clear()
         self.module = module
         self.objcmodule = make_objcmodule(module)
@@ -903,7 +935,10 @@ class ObjectiveCWrapperGenerator(object):
         extension_signatures = []
 
         # TODO: support UMat versions of declarations (implement UMat-wrapper for Java)
-        parser = hdr_parser.CppHeaderParser(generate_umat_decls=False)
+        parser = hdr_parser.CppHeaderParser(
+            generate_umat_decls=False,
+            preprocessor_definitions=preprocessor_definitions
+        )
 
         module_ci = self.add_class( ['class ' + self.Module, '', [], []]) # [ 'class/struct cname', ':bases', [modlist] [props] ]
         module_ci.header_import = module + '.hpp'
@@ -1111,24 +1146,31 @@ class ObjectiveCWrapperGenerator(object):
             if fi.docstring:
                 lines = fi.docstring.splitlines()
                 toWrite = []
+                last_line_was_param = False
                 for index, line in enumerate(lines):
+                    line = re.sub(r"([(\s])#(.+?)([).,\s]|$)", lambda x: x.group(1) + hash_link(x.group(2), ci.objc_name, fi.name) + x.group(3), line)
                     p0 = line.find("@param")
                     if p0 != -1:
                         p0 += 7 # len("@param" + 1)
                         p1 = line.find(' ', p0)
                         p1 = len(line) if p1 == -1 else p1
                         name = line[p0:p1]
+                        last_line_was_param = True
                         for arg in args:
                             if arg.name == name:
-                                toWrite.append(re.sub('\*\s*@param ', '* @param ', line))
+                                toWrite.append(re.sub(r'\*\s*@param ', '* @param ', line))
                                 break
                     else:
                         s0 = line.find("@see")
                         if s0 != -1:
+                            if last_line_was_param:
+                                # separate from @param lines
+                                toWrite.append(" *")
                             sees = line[(s0 + 5):].split(",")
-                            toWrite.append(line[:(s0 + 5)] + ", ".join(["`" + see_lookup(ci.objc_name, see.strip()) + "`" for see in sees]))
+                            toWrite.append(line[:s0] + "- SeeAlso " + ", ".join([see_lookup(ci.objc_name, see.strip()) for see in sees]))
                         else:
                             toWrite.append(line)
+                        last_line_was_param = False
 
                 for line in toWrite:
                     method_declarations.write(line + "\n")
@@ -1313,6 +1355,10 @@ $unrefined_call$epilogue$ret
                     if ci.cname in enum_fix:
                         typeNameShort = enum_fix[ci.cname].get(typeNameShort, typeNameShort)
 
+                    enums.add(typeNameShort)
+                    for c in consts:
+                        enum_value_lookup[c.name] = typeNameShort
+
                     ci.enum_declarations.write("""
 // C++: enum {1} ({2})
 typedef NS_ENUM(int, {1}) {{
@@ -1446,7 +1492,9 @@ typedef NS_ENUM(int, {1}) {{
         opencv_header = "#import <Foundation/Foundation.h>\n\n"
         opencv_header += "// ! Project version number\nFOUNDATION_EXPORT double " + framework_name + "VersionNumber;\n\n"
         opencv_header += "// ! Project version string\nFOUNDATION_EXPORT const unsigned char " + framework_name + "VersionString[];\n\n"
-        opencv_header += "\n".join(["#import  <" + framework_name + "/%s>" % os.path.basename(f) for f in self.header_files])
+        opencv_header += "\n".join(["#define AVAILABLE_" + m['name'].upper() for m in config['modules']])
+        opencv_header += "\n\n"
+        opencv_header += "\n".join(["#import <" + framework_name + "/%s>" % os.path.basename(f) for f in self.header_files])
         self.save(opencv_header_file, opencv_header)
         opencv_modulemap_file = os.path.join(output_objc_path, framework_name + ".modulemap")
         opencv_modulemap = "framework module " + framework_name + " {\n"
@@ -1454,17 +1502,39 @@ typedef NS_ENUM(int, {1}) {{
         opencv_modulemap += "\n".join(["  header \"%s\"" % os.path.basename(f) for f in self.header_files])
         opencv_modulemap += "\n  export *\n  module * {export *}\n}\n"
         self.save(opencv_modulemap_file, opencv_modulemap)
+        available_modules = " ".join(["-DAVAILABLE_" + m['name'].upper() for m in config['modules']])
         cmakelist_template = read_contents(os.path.join(SCRIPT_DIR, 'templates/cmakelists.template'))
-        cmakelist = Template(cmakelist_template).substitute(modules = ";".join(modules), framework = framework_name, objc_target=objc_target)
+        doc_catalog = output_objc_path + "/../Documentation.docc"
+        doc_resources = os.path.join(doc_catalog, "Resources")
+        cmakelist = Template(cmakelist_template).substitute(
+            modules = ";".join(modules),
+            framework = framework_name,
+            objc_target = objc_target,
+            module_availability_defines = available_modules,
+        )
         self.save(os.path.join(dstdir, "CMakeLists.txt"), cmakelist)
+        mkdir_p(doc_resources)
         mkdir_p(os.path.join(output_objc_build_path, "framework_build"))
         mkdir_p(os.path.join(output_objc_build_path, "test_build"))
-        mkdir_p(os.path.join(output_objc_build_path, "doc_build"))
-        with open(os.path.join(SCRIPT_DIR, '../doc/README.md')) as readme_in:
-            readme_body = readme_in.read()
-        readme_body += "\n\n\n##Modules\n\n" + ", ".join(["`" + m.capitalize() + "`" for m in modules])
-        with open(os.path.join(output_objc_build_path, "doc_build/README.md"), "w") as readme_out:
-            readme_out.write(readme_body)
+        landing_page_body_in = ""
+        if objc_target == "ios" or objc_target == "osx":
+            with open(os.path.join(SCRIPT_DIR, '../doc/LandingPage_' + objc_target + '.md')) as landing_page_in:
+                landing_page_body_in = landing_page_in.read()
+        landing_page_body_out = "# ``" + framework_name + "`` Framework\n\n" + landing_page_body_in
+        landing_page_body_out += "\n\n\n## Modules\n\n" + ", ".join(["``" + m.capitalize() + "``" for m in modules]) + "\n"
+        with open(os.path.join(doc_catalog, "LandingPage.md"), "w") as landing_page_out:
+            landing_page_out.write(landing_page_body_out)
+        for m in config['modules']:
+            pic_files = os.path.join(ROOT_DIR, m['location'], 'doc', 'pics')
+            if os.path.exists(pic_files):
+                copy_tree(pic_files, doc_resources)
+        if objc_target == "ios":
+            copy_tree(os.path.join(SCRIPT_DIR, '../doc/pics/ios'), doc_resources)
+        if objc_target == "osx":
+            copy_tree(os.path.join(SCRIPT_DIR, '../doc/pics/osx'), doc_resources)
+        if objc_target == "ios" or objc_target == "osx":
+            copy_tree(os.path.join(SCRIPT_DIR, '../doc/pics/common'), doc_resources)
+
         if framework_name != "OpenCV":
             for dirname, dirs, files in os.walk(os.path.join(testdir, "test")):
                 if dirname.endswith('/resources'):
@@ -1475,7 +1545,7 @@ typedef NS_ENUM(int, {1}) {{
                         body = file.read()
                     body = body.replace("import OpenCV", "import " + framework_name)
                     body = body.replace("#import <OpenCV/OpenCV.h>", "#import <" + framework_name + "/" + framework_name + ".h>")
-                    with codecs.open(filepath, "w", "utf-8") as file:
+                    with open(filepath, "w", encoding="utf-8") as file:
                         file.write(body)
 
 
@@ -1509,13 +1579,13 @@ def escape_underscore(str):
     return str.replace('_', '\\_')
 
 def escape_texttt(str):
-    return re.sub(re.compile('texttt{(.*?)\}', re.DOTALL), lambda x: 'texttt{' + escape_underscore(x.group(1)) + '}', str)
+    return re.sub(re.compile('texttt{(.*?)}', re.DOTALL), lambda x: 'texttt{' + escape_underscore(x.group(1)) + '}', str)
 
 def get_macros(tex):
     out = ""
-    if re.search("\\\\fork\s*{", tex):
+    if re.search(r"\\fork\s*{", tex):
         out += "\\newcommand{\\fork}[4]{ \\left\\{ \\begin{array}{l l} #1 & \\text{#2}\\\\\\\\ #3 & \\text{#4}\\\\\\\\ \\end{array} \\right.} "
-    if re.search("\\\\vecthreethree\s*{", tex):
+    if re.search(r"\\vecthreethree\s*{", tex):
         out += "\\newcommand{\\vecthreethree}[9]{ \\begin{bmatrix} #1 & #2 & #3\\\\\\\\ #4 & #5 & #6\\\\\\\\ #7 & #8 & #9 \\end{bmatrix} } "
     return out
 
@@ -1534,10 +1604,11 @@ def sanitize_documentation_string(doc, type):
     doc = re.sub(re.compile('\\\\f\\$(.*?)\\\\f\\$', re.DOTALL), lambda x: '`$$' + fix_tex(x.group(1)) + '$$`', doc)
     doc = re.sub(re.compile('\\\\f\\[(.*?)\\\\f\\]', re.DOTALL), lambda x: '`$$' + fix_tex(x.group(1)) + '$$`', doc)
     doc = re.sub(re.compile('\\\\f\\{(.*?)\\\\f\\}', re.DOTALL), lambda x: '`$$' + fix_tex(x.group(1)) + '$$`', doc)
+    doc = re.sub(r"!\[(.*)]\((?:.*/)*(.+)\.(?:png|jpg|svg)\)", "![\\1](\\2)", doc)
 
     doc = doc.replace("@anchor", "") \
         .replace("@brief ", "").replace("\\brief ", "") \
-        .replace("@cite", "CITE:") \
+        .replace("@cite", "*Cite:*") \
         .replace("@code{.cpp}", "<code>") \
         .replace("@code{.txt}", "<code>") \
         .replace("@code", "<code>") \
@@ -1549,14 +1620,14 @@ def sanitize_documentation_string(doc, type):
         .replace("@endcode", "</code>") \
         .replace("@endinternal", "") \
         .replace("@file", "") \
-        .replace("@include", "INCLUDE:") \
+        .replace("@include", "Include:") \
         .replace("@ingroup", "") \
         .replace("@internal", "") \
         .replace("@overload", "") \
         .replace("@param[in]", "@param") \
         .replace("@param[out]", "@param") \
-        .replace("@ref", "REF:") \
-        .replace("@note", "NOTE:") \
+        .replace("@ref", "*Ref:*") \
+        .replace("@note", "*Note:*") \
         .replace("@returns", "@return") \
         .replace("@sa ", "@see ") \
         .replace("@snippet", "SNIPPET:") \
@@ -1598,7 +1669,7 @@ if __name__ == "__main__":
     arg_parser = argparse.ArgumentParser(description='OpenCV Objective-C Wrapper Generator')
     arg_parser.add_argument('-p', '--parser', required=True, help='OpenCV header parser')
     arg_parser.add_argument('-c', '--config', required=True, help='OpenCV modules config')
-    arg_parser.add_argument('-t', '--target', required=True, help='Target (either ios or osx)')
+    arg_parser.add_argument('-t', '--target', required=True, help='Target (either ios or osx or visionos)')
     arg_parser.add_argument('-f', '--framework', required=True, help='Framework name')
 
     args=arg_parser.parse_args()
@@ -1659,7 +1730,9 @@ if __name__ == "__main__":
                h_files += [os.path.join(root, filename) for filename in fnmatch.filter(filenames, '*.h')]
                hpp_files += [os.path.join(root, filename) for filename in fnmatch.filter(filenames, '*.hpp')]
             srcfiles = h_files + hpp_files
-            srcfiles = [f for f in srcfiles if not re_bad.search(f.replace('\\', '/'))]
+            # Use relative paths to avoid being affected by the name of the parent directory.
+            # See https://github.com/opencv/opencv/issues/26712
+            srcfiles = [f for f in srcfiles if not re_bad.search(os.path.relpath(f, module_location).replace('\\', '/'))]
         logging.info("\nFiles (%d):\n%s", len(srcfiles), pformat(srcfiles))
 
         common_headers_fname = os.path.join(misc_location, 'filelist_common')
@@ -1669,6 +1742,7 @@ if __name__ == "__main__":
         logging.info("\nCommon headers (%d):\n%s", len(common_headers), pformat(common_headers))
 
         gendict_fname = os.path.join(misc_location, 'gen_dict.json')
+        module_source_map = {}
         if os.path.exists(gendict_fname):
             with open(gendict_fname) as f:
                 gen_type_dict = json.load(f)
@@ -1685,6 +1759,7 @@ if __name__ == "__main__":
             header_fix.update(gen_type_dict.get("header_fix", {}))
             enum_fix.update(gen_type_dict.get("enum_fix", {}))
             const_fix.update(gen_type_dict.get("const_fix", {}))
+            module_source_map = gen_type_dict.get("SourceMap", {})
             namespaces_dict.update(gen_type_dict.get("namespaces_dict", {}))
             module_imports += gen_type_dict.get("module_imports", [])
 
@@ -1693,15 +1768,10 @@ if __name__ == "__main__":
         if os.path.exists(objc_files_dir):
             copied_files += copy_objc_files(objc_files_dir, objc_base_path, module, True)
 
-        if args.target == 'ios':
-            ios_files_dir = os.path.join(misc_location, 'ios')
-            if os.path.exists(ios_files_dir):
-                copied_files += copy_objc_files(ios_files_dir, objc_base_path, module, True)
-
-        if args.target == 'osx':
-            osx_files_dir = os.path.join(misc_location, 'macosx')
-            if os.path.exists(osx_files_dir):
-                copied_files += copy_objc_files(osx_files_dir, objc_base_path, module, True)
+        target_path = 'macosx' if args.target == 'osx' else module_source_map.get(args.target, args.target)
+        target_files_dir = os.path.join(misc_location, target_path)
+        if os.path.exists(target_files_dir):
+            copied_files += copy_objc_files(target_files_dir, objc_base_path, module, True)
 
         objc_test_files_dir = os.path.join(misc_location, 'test')
         if os.path.exists(objc_test_files_dir):
@@ -1713,7 +1783,9 @@ if __name__ == "__main__":
         manual_classes = [x for x in [x[x.rfind('/')+1:-2] for x in [x for x in copied_files if x.endswith('.h')]] if x in type_dict]
 
         if len(srcfiles) > 0:
-            generator.gen(srcfiles, module, dstdir, objc_base_path, common_headers, manual_classes)
+            generator.gen(srcfiles, module, dstdir, objc_base_path,
+                          common_headers, manual_classes,
+                          config.get("preprocessor_definitions"))
         else:
             logging.info("No generated code for module: %s", module)
     generator.finalize(args.target, objc_base_path, objc_build_dir)

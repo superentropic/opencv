@@ -67,9 +67,11 @@ TEST(SurfFeaturesFinder, CanFindInROIs)
     int tl_rect_count = 0, br_rect_count = 0, bad_count = 0;
     for (const auto &keypoint : roi_features.keypoints)
     {
-        if (rois[0].contains(keypoint.pt))
+        // Workaround for https://github.com/opencv/opencv/issues/26016
+        // To keep its behaviour, keypoint.pt casts to Point_<int>.
+        if (rois[0].contains(Point_<int>(keypoint.pt)))
             tl_rect_count++;
-        else if (rois[1].contains(keypoint.pt))
+        else if (rois[1].contains(Point_<int>(keypoint.pt)))
             br_rect_count++;
         else
             bad_count++;
@@ -91,7 +93,7 @@ TEST(ParallelFeaturesFinder, IsSameWithSerial)
     detail::ImageFeatures serial_features;
     detail::computeImageFeatures(serial_finder, img, serial_features);
 
-    vector<Mat> imgs(50, img);
+    vector<Mat> imgs(8, img);  // the vector path is a serial loop; 8 copies still overlap if it is ever parallelized
     vector<detail::ImageFeatures> para_features(imgs.size());
     detail::computeImageFeatures(para_finder, imgs, para_features);  // FIXIT This call doesn't use parallel_for_()
 
@@ -102,13 +104,11 @@ TEST(ParallelFeaturesFinder, IsSameWithSerial)
     {
         SCOPED_TRACE(cv::format("i=%zu", i));
         EXPECT_EQ(serial_descriptors.size(), para_features[i].descriptors.size());
-#if 0 // FIXIT ORB descriptors are not bit-exact (perhaps due internal parallel_for usage)
-        ASSERT_EQ(0, cv::norm(u_serial_descriptors, para_features[i].descriptors, NORM_L1))
-            << "serial_size=" << u_serial_descriptors.size()
+        ASSERT_EQ(0, cv::norm(serial_descriptors, para_features[i].descriptors, NORM_L1))
+            << "serial_size=" << serial_descriptors.size()
             << " par_size=" << para_features[i].descriptors.size()
-            << endl << u_serial_descriptors.getMat(ACCESS_READ)
+            << endl << serial_descriptors
             << endl << endl << para_features[i].descriptors.getMat(ACCESS_READ);
-#endif
         EXPECT_EQ(serial_features.img_size, para_features[i].img_size);
         EXPECT_EQ(serial_features.keypoints.size(), para_features[i].keypoints.size());
     }

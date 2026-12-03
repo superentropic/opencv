@@ -78,7 +78,7 @@ using namespace cv;
 static const char* trackbar_text =
 "                                                                                             ";
 
-#if defined _M_X64 || defined __x86_64 || defined _M_ARM64
+#if defined _M_X64 || defined __x86_64 || defined _M_ARM64 || defined _M_ARM64EC
 
 #define icvGetWindowLongPtr GetWindowLongPtr
 #define icvSetWindowLongPtr(hwnd, id, ptr) SetWindowLongPtr(hwnd, id, (LONG_PTR)(ptr))
@@ -229,6 +229,7 @@ struct CvWindow : public std::enable_shared_from_this<CvWindow>
     HGLRC hGLRC = 0;
 
     CvOpenGlDrawCallback glDrawCallback = nullptr;
+    CvOpenGlFreeCallback glFreeCallback = nullptr;
     void* glDrawData = nullptr;
 #endif
 };
@@ -395,7 +396,7 @@ static const char* const icvWindowPosRootKey = "Software\\OpenCV\\HighGUI\\Windo
 //<a href="mailto:pgruebele@cox.net">pgruebele@cox.net</a>
 // Restores the window position from the registry saved position.
 static void
-icvLoadWindowPos(const char* name, CvRect& rect)
+icvLoadWindowPos(const char* name, Rect& rect)
 {
     HKEY hkey;
     char szKey[1024];
@@ -454,7 +455,7 @@ icvLoadWindowPos(const char* name, CvRect& rect)
 //<a href="mailto:pgruebele@cox.net">pgruebele@cox.net</a>
 // philipg.  Saves the window position in the registry
 static void
-icvSaveWindowPos(const char* name, CvRect rect)
+icvSaveWindowPos(const char* name, Rect rect)
 {
     static const DWORD MAX_RECORD_COUNT = 100;
     HKEY hkey;
@@ -517,10 +518,8 @@ icvSaveWindowPos(const char* name, CvRect rect)
 
 static Rect getImageRect_(CvWindow& window);
 
-CvRect cvGetWindowRect_W32(const char* name)
+cv::Rect cvGetWindowRect_W32(const char* name)
 {
-    CV_FUNCNAME("cvGetWindowRect_W32");
-
     AutoLock lock(getWindowMutex());
 
     if (!name)
@@ -532,7 +531,7 @@ CvRect cvGetWindowRect_W32(const char* name)
 
     Rect r = getImageRect_(*window);
 
-    CvRect result = cvRect(r.x, r.y, r.width, r.height);
+    cv::Rect result(r.x, r.y, r.width, r.height);
     return result;
 }
 
@@ -548,8 +547,6 @@ static Rect getImageRect_(CvWindow& window)
 
 double cvGetModeWindow_W32(const char* name)//YV
 {
-    CV_FUNCNAME("cvGetModeWindow_W32");
-
     AutoLock lock(getWindowMutex());
 
     if (!name)
@@ -566,8 +563,6 @@ static bool setModeWindow_(CvWindow& window, int mode);
 
 void cvSetModeWindow_W32(const char* name, double prop_value)//Yannick Verdie
 {
-    CV_FUNCNAME("cvSetModeWindow_W32");
-
     AutoLock lock(getWindowMutex());
 
     if (!name)
@@ -590,7 +585,7 @@ static bool setModeWindow_(CvWindow& window, int mode)
 
     {
         DWORD dwStyle = (DWORD)GetWindowLongPtr(window.frame, GWL_STYLE);
-        CvRect position;
+        Rect position;
 
         if (window.status == cv::WINDOW_FULLSCREEN && mode == cv::WINDOW_NORMAL)
         {
@@ -608,7 +603,7 @@ static bool setModeWindow_(CvWindow& window, int mode)
             //save dimension
             RECT rect = { 0 };
             GetWindowRect(window.frame, &rect);
-            CvRect rectCV = cvRect(rect.left, rect.top,rect.right - rect.left, rect.bottom - rect.top);
+            Rect rectCV(rect.left, rect.top,rect.right - rect.left, rect.bottom - rect.top);
             icvSaveWindowPos(window.name.c_str(), rectCV);
 
             //Look at coordinate for fullscreen
@@ -676,7 +671,7 @@ void cvSetPropTopmost_W32(const char* name, const bool topmost)
 
 static bool setPropTopmost_(CvWindow& window, bool topmost)
 {
-    HWND flag    = topmost ? HWND_TOPMOST : HWND_TOP;
+    HWND flag    = topmost ? HWND_TOPMOST : HWND_NOTOPMOST;
     BOOL success = SetWindowPos(window.frame, flag, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
 
     if (!success)
@@ -820,8 +815,6 @@ double cvGetPropWindowAutoSize_W32(const char* name)
 {
     double result = -1;
 
-    CV_FUNCNAME("cvSetCloseCallback");
-
     AutoLock lock(getWindowMutex());
 
     if (!name)
@@ -839,8 +832,6 @@ double cvGetPropWindowAutoSize_W32(const char* name)
 double cvGetRatioWindow_W32(const char* name)
 {
     double result = -1;
-
-    CV_FUNCNAME("cvGetRatioWindow_W32");
 
     AutoLock lock(getWindowMutex());
 
@@ -861,8 +852,6 @@ double cvGetOpenGlProp_W32(const char* name)
     double result = -1;
 
 #ifdef HAVE_OPENGL
-    CV_FUNCNAME("cvGetOpenGlProp_W32");
-
     AutoLock lock(getWindowMutex());
 
     if (!name)
@@ -884,8 +873,6 @@ double cvGetPropVisible_W32(const char* name)
 {
     double result = -1;
 
-    CV_FUNCNAME("cvGetPropVisible_W32");
-
     AutoLock lock(getWindowMutex());
 
     if (!name)
@@ -906,8 +893,6 @@ namespace
 {
     void createGlContext(HWND hWnd, HDC& hGLDC, HGLRC& hGLRC, bool& useGl)
     {
-        CV_FUNCNAME("createGlContext");
-
         AutoLock lock(getWindowMutex());
 
         useGl = false;
@@ -959,8 +944,6 @@ namespace
 
     void releaseGlContext(CvWindow& window)
     {
-        //CV_FUNCNAME("releaseGlContext");
-
         AutoLock lock(getWindowMutex());
 
         if (window.hGLRC)
@@ -980,8 +963,6 @@ namespace
 
     void drawGl(CvWindow& window)
     {
-        CV_FUNCNAME("drawGl");
-
         AutoLock lock(getWindowMutex());
 
         if (!wglMakeCurrent(window.dc, window.hGLRC))
@@ -998,8 +979,6 @@ namespace
 
     void resizeGl(CvWindow& window)
     {
-        CV_FUNCNAME("resizeGl");
-
         AutoLock lock(getWindowMutex());
 
         if (!wglMakeCurrent(window.dc, window.hGLRC))
@@ -1015,8 +994,6 @@ static std::shared_ptr<CvWindow> namedWindow_(const std::string& name, int flags
 
 int namedWindowImpl(const char* name, int flags)
 {
-    CV_FUNCNAME("namedWindowImpl");
-
     AutoLock lock(getWindowMutex());
 
     if (!name)
@@ -1047,7 +1024,7 @@ static std::shared_ptr<CvWindow> namedWindow_(const std::string& name, int flags
     HGLRC hGLRC;
 #endif
 
-    CvRect rect;
+    Rect rect;
     icvLoadWindowPos(name.c_str(), rect);
 
     if (!(flags & cv::WINDOW_AUTOSIZE))//YV add border in order to resize the window
@@ -1108,6 +1085,7 @@ static std::shared_ptr<CvWindow> namedWindow_(const std::string& name, int flags
     }
 
     window->glDrawCallback = 0;
+    window->glFreeCallback = 0;
     window->glDrawData = 0;
 #endif
 
@@ -1133,8 +1111,6 @@ static std::shared_ptr<CvWindow> namedWindow_(const std::string& name, int flags
 
 void setOpenGLContextImpl(const char* name)
 {
-    CV_FUNCNAME("setOpenGLContextImpl");
-
     AutoLock lock(getWindowMutex());
 
     if (!name)
@@ -1153,8 +1129,6 @@ void setOpenGLContextImpl(const char* name)
 
 void updateWindowImpl(const char* name)
 {
-    CV_FUNCNAME("updateWindowImpl");
-
     AutoLock lock(getWindowMutex());
 
     if (!name)
@@ -1169,8 +1143,6 @@ void updateWindowImpl(const char* name)
 
 void setOpenGLDrawCallbackImpl(const char* name, CvOpenGlDrawCallback callback, void* userdata)
 {
-    CV_FUNCNAME("cvCreateOpenGLCallback");
-
     AutoLock lock(getWindowMutex());
 
     if (!name)
@@ -1185,6 +1157,51 @@ void setOpenGLDrawCallbackImpl(const char* name, CvOpenGlDrawCallback callback, 
 
     window->glDrawCallback = callback;
     window->glDrawData = userdata;
+}
+
+void setOpenGLFreeCallbackImpl(const char* name, CvOpenGlFreeCallback callback)
+{
+    AutoLock lock(getWindowMutex());
+
+    if (!name)
+        CV_Error(Error::StsNullPtr, "NULL name string");
+
+    auto window = icvFindWindowByName(name);
+    if (!window)
+        CV_Error_(Error::StsNullPtr, ("NULL window: '%s'", name));
+
+    if (!window->useGl)
+        CV_Error(Error::OpenGlNotSupported, "Window was created without OpenGL context");
+
+    window->glFreeCallback = callback;
+}
+
+CvOpenGlDrawCallback getOpenGLDrawCallbackImpl(const char* name)
+{
+    AutoLock lock(getWindowMutex());
+
+    if (!name)
+        CV_Error(Error::StsNullPtr, "NULL name string");
+
+    auto window = icvFindWindowByName(name);
+    if (!window || !window->useGl)
+        return NULL;
+
+    return window->glDrawCallback;
+}
+
+void* getOpenGLUserDataImpl(const char* name)
+{
+    AutoLock lock(getWindowMutex());
+
+    if (!name)
+        CV_Error(Error::StsNullPtr, "NULL name string");
+
+    auto window = icvFindWindowByName(name);
+    if (!window || !window->useGl)
+        return NULL;
+
+    return window->glDrawData;
 }
 
 #endif // HAVE_OPENGL
@@ -1209,13 +1226,15 @@ static void icvRemoveWindow(const std::shared_ptr<CvWindow>& window_)
     }
 
 #ifdef HAVE_OPENGL
+    if (window.glFreeCallback && window.glDrawData)
+        window.glFreeCallback(window.glDrawData);
     if (window.useGl)
         releaseGlContext(window);
 #endif
 
     if (window.frame)
         GetWindowRect(window.frame, &wrect);
-    icvSaveWindowPos(window.name.c_str(), cvRect(wrect.left, wrect.top, wrect.right-wrect.left, wrect.bottom-wrect.top));
+    icvSaveWindowPos(window.name.c_str(), Rect(wrect.left, wrect.top, wrect.right-wrect.left, wrect.bottom-wrect.top));
 
     if (window.hwnd)
         icvSetWindowLongPtr(window.hwnd, CV_USERDATA, 0);
@@ -1244,8 +1263,6 @@ static void icvRemoveWindow(const std::shared_ptr<CvWindow>& window_)
 
 void destroyWindowImpl(const char* name)
 {
-    CV_FUNCNAME("destroyWindowImpl");
-
     AutoLock lock(getWindowMutex());
 
     if (!name)
@@ -1361,12 +1378,10 @@ static void icvUpdateWindowPos(CvWindow& window)
                rect.bottom - rect.top, TRUE);
 }
 
-static void showImage_(CvWindow& window, const Mat& image);
+static void showImage_(CvWindow& window, InputArray arr);
 
-void showImageImpl(const char* name, const CvArr* arr)
+void showImageImpl(const char* name, InputArray arr)
 {
-    CV_FUNCNAME("showImageImpl");
-
     if (!name)
         CV_Error(Error::StsNullPtr, "NULL name");
 
@@ -1382,25 +1397,23 @@ void showImageImpl(const char* name, const CvArr* arr)
         }
     }
 
-    if (!window || !arr)
+    if (!window || arr.empty())
         return; // keep silence here.
 
-    CvMat stub = {};
-    CvMat* image_c = cvGetMat(arr, &stub);
-    Mat image = cv::cvarrToMat(image_c);
 #ifdef HAVE_OPENGL
     if (window->useGl)
     {
-        cv::imshow(name, image);
+        cv::imshow(name, arr);
         return;
     }
 #endif
-    return showImage_(*window, image);
+    return showImage_(*window, arr);
 }
 
-static void showImage_(CvWindow& window, const Mat& image)
+static void showImage_(CvWindow& window, InputArray arr)
 {
     AutoLock lock(window.mutex);
+    Mat image = arr.getMat();
 
     SIZE size = { 0, 0 };
     int channels = 0;
@@ -1455,8 +1468,6 @@ static void resizeWindow_(CvWindow& window, const Size& size);
 
 void resizeWindowImpl(const char* name, int width, int height)
 {
-    CV_FUNCNAME("resizeWindowImpl");
-
     AutoLock lock(getWindowMutex());
 
     if (!name)
@@ -1497,8 +1508,6 @@ static void moveWindow_(CvWindow& window, const Point& pt);
 
 void moveWindowImpl(const char* name, int x, int y)
 {
-    CV_FUNCNAME("moveWindowImpl");
-
     AutoLock lock(getWindowMutex());
 
     if (!name)
@@ -1840,7 +1849,11 @@ static LRESULT CALLBACK HighGUIProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
             pt.x = GET_X_LPARAM(lParam);
             pt.y = GET_Y_LPARAM(lParam);
 
+#ifdef HAVE_OPENGL
+            if ((window.flags & cv::WINDOW_AUTOSIZE) || window.glFreeCallback)
+#else
             if (window.flags & cv::WINDOW_AUTOSIZE)
+#endif
             {
                 // As user can't change window size, do not scale window coordinates. Underlying windowing system
                 // may prevent full window from being displayed and in this case coordinates should not be scaled.
@@ -2024,7 +2037,7 @@ static void icvUpdateTrackbar(CvTrackbar& trackbar, int pos)
             memcpy(pos_text, trackbar.name.c_str(), name_len + 1);
         }
 
-        sprintf(pos_text + strlen(pos_text), "%s: %d\n", suffix, pos);
+        snprintf(pos_text + strlen(pos_text), sizeof(pos_text) - strlen(pos_text), "%s: %d\n", suffix, pos);
         SetWindowText(trackbar.buddy, pos_text);
     }
 }
@@ -2151,18 +2164,27 @@ static void showSaveDialog(CvWindow& window)
 #ifdef HAVE_JPEG
                       "JPEG files (*.jpeg;*.jpg;*.jpe)\0*.jpeg;*.jpg;*.jpe\0"
 #endif
+#ifdef HAVE_JPEGXL
+                      "JPEG XL files (*.jxl)\0*.jxl\0"
+#endif
 #ifdef HAVE_TIFF
                       "TIFF Files (*.tiff;*.tif)\0*.tiff;*.tif\0"
 #endif
-#ifdef HAVE_JASPER
+#if defined(HAVE_JASPER) || defined(HAVE_OPENJPEG)
                       "JPEG-2000 files (*.jp2)\0*.jp2\0"
 #endif
 #ifdef HAVE_WEBP
                       "WebP files (*.webp)\0*.webp\0"
 #endif
-                      "Portable image format (*.pbm;*.pgm;*.ppm;*.pxm;*.pnm)\0*.pbm;*.pgm;*.ppm;*.pxm;*.pnm\0"
+                      "Portable image format (*.pbm;*.pgm;*.ppm;*.pnm;*.pam)\0*.pbm;*.pgm;*.ppm;*.pnm;*.pam\0"
 #ifdef HAVE_OPENEXR
                       "OpenEXR Image files (*.exr)\0*.exr\0"
+#endif
+#ifdef HAVE_AVIF
+                      "AVIF files (*.avif)\0*.avif\0"
+#endif
+#ifdef HAVE_IMGCODEC_GIF
+                      "Graphics Interchange Format 89a(*.gif)\0*.gif\0"
 #endif
                       "Radiance HDR (*.hdr;*.pic)\0*.hdr;*.pic\0"
                       "Sun raster files (*.sr;*.ras)\0*.sr;*.ras\0"
@@ -2184,7 +2206,7 @@ static void showSaveDialog(CvWindow& window)
     }
 #else
     CV_UNUSED(window);
-    CV_LOG_WARNING("Save dialog requires enabled 'imgcodecs' module.");
+    CV_LOG_WARNING(NULL, "Save dialog requires enabled 'imgcodecs' module.");
     return;
 #endif
 }
@@ -2335,8 +2357,6 @@ icvCreateTrackbar(const char* trackbar_name, const char* window_name,
                   int* val, int count, CvTrackbarCallback on_notify,
                   CvTrackbarCallback2 on_notify2, void* userdata)
 {
-    CV_FUNCNAME("icvCreateTrackbar");
-
     AutoLock lock(getWindowMutex());
 
     if (!window_name || !trackbar_name)
@@ -2411,21 +2431,6 @@ std::shared_ptr<CvTrackbar> createTrackbar_(CvWindow& window, const std::string&
 
     /* Retrieve current buttons count */
     int bcount = (int)SendMessage(window.toolbar.toolbar, TB_BUTTONCOUNT, 0, 0);
-
-    if (bcount > 0)
-    {
-        /* If this is not the first button then we need to
-        separate it from the previous one */
-        tbs.iBitmap = 0;
-        tbs.idCommand = bcount; // Set button id to it's number
-        tbs.iString = 0;
-        tbs.fsStyle = TBSTYLE_SEP;
-        tbs.fsState = TBSTATE_ENABLED;
-        SendMessage(window.toolbar.toolbar, TB_ADDBUTTONS, 1, (LPARAM)&tbs);
-
-        // Retrieve current buttons count
-        bcount = (int)SendMessage(window.toolbar.toolbar, TB_BUTTONCOUNT, 0, 0);
-    }
 
     /* Add a button which we're going to cover with the slider */
     tbs.iBitmap = 0;
@@ -2528,8 +2533,6 @@ int createTrackbar2Impl(const char* trackbar_name, const char* window_name,
 
 void setMouseCallbackImpl(const char* name, CvMouseCallback on_mouse, void* param)
 {
-    CV_FUNCNAME("setMouseCallbackImpl");
-
     if (!name)
         CV_Error(Error::StsNullPtr, "NULL window name");
 
@@ -2546,8 +2549,6 @@ void setMouseCallbackImpl(const char* name, CvMouseCallback on_mouse, void* para
 
 int getTrackbarPosImpl(const char* trackbar_name, const char* window_name)
 {
-    CV_FUNCNAME("getTrackbarPosImpl");
-
     AutoLock lock(getWindowMutex());
 
     if (trackbar_name == 0 || window_name == 0)
@@ -2567,8 +2568,6 @@ int getTrackbarPosImpl(const char* trackbar_name, const char* window_name)
 
 void setTrackbarPosImpl(const char* trackbar_name, const char* window_name, int pos)
 {
-    CV_FUNCNAME("setTrackbarPosImpl");
-
     AutoLock lock(getWindowMutex());
 
     if (trackbar_name == 0 || window_name == 0)
@@ -2597,8 +2596,6 @@ void setTrackbarPosImpl(const char* trackbar_name, const char* window_name, int 
 
 void setTrackbarMaxImpl(const char* trackbar_name, const char* window_name, int maxval)
 {
-    CV_FUNCNAME("setTrackbarMaxImpl");
-
     if (trackbar_name == 0 || window_name == 0)
     {
         CV_Error(Error::StsNullPtr, "NULL trackbar or window name");
@@ -2626,8 +2623,6 @@ void setTrackbarMaxImpl(const char* trackbar_name, const char* window_name, int 
 
 void setTrackbarMinImpl(const char* trackbar_name, const char* window_name, int minval)
 {
-    CV_FUNCNAME("setTrackbarMinImpl");
-
     if (trackbar_name == 0 || window_name == 0)
     {
         CV_Error(Error::StsNullPtr, "NULL trackbar or window name");
@@ -2753,7 +2748,7 @@ public:
         switch ((WindowPropertyFlags)prop)
         {
         case WND_PROP_FULLSCREEN:
-            if (value != WINDOW_NORMAL && value != WINDOW_FULLSCREEN)  // bad arg
+            if ((int)value != WINDOW_NORMAL && (int)value != WINDOW_FULLSCREEN)  // bad arg
                 break;
             setModeWindow_(window, (int)value);
             return true;
@@ -2951,6 +2946,11 @@ public:
     int pollKey() CV_OVERRIDE
     {
         return pollKey_W32();
+    }
+
+    const std::string getName() const CV_OVERRIDE
+    {
+        return "WIN32";
     }
 };  // Win32BackendUI
 

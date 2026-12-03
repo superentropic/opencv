@@ -76,9 +76,13 @@ static bool parse_bool(std::string str)
 {
     std::transform(str.begin(), str.end(), str.begin(), details::char_tolower);
     std::istringstream is(str);
-    bool b;
-    is >> (str.size() > 1 ? std::boolalpha : std::noboolalpha) >> b;
-    return b;
+    bool value = false;
+    is >> (str.size() > 1 ? std::boolalpha : std::noboolalpha) >> value;
+
+    if (is.fail())
+        CV_Error_(Error::StsBadArg, ("can not convert: [%s] to [bool]", str.c_str()));
+
+    return value;
 }
 
 static void from_str(const String& str, Param type, void* dst)
@@ -226,6 +230,9 @@ CommandLineParser::CommandLineParser(int argc, const char* const argv[], const S
     for (size_t i = 0; i < k.size(); i++)
     {
         std::vector<String> l = impl->split_string(k[i], '|', true);
+        if (l.size() < 3)
+            CV_Error_(Error::StsParseError,
+                ("invalid key description '{%s}': expected 'names | default | help'", k[i].c_str()));
         CommandLineParserParams p;
         p.keys = impl->split_string(l[0]);
         p.def_value = l[1];
@@ -464,7 +471,7 @@ std::vector<String> CommandLineParser::Impl::split_range_string(const String& _s
         {
             if (begin == true)
             {
-                throw cv::Exception(CV_StsParseError,
+                throw cv::Exception(cv::Error::StsParseError,
                          String("error in split_range_string(")
                          + str
                          + String(", ")
@@ -484,7 +491,7 @@ std::vector<String> CommandLineParser::Impl::split_range_string(const String& _s
         {
             if (begin == false)
             {
-                throw cv::Exception(CV_StsParseError,
+                throw cv::Exception(cv::Error::StsParseError,
                          String("error in split_range_string(")
                          + str
                          + String(", ")
@@ -508,7 +515,7 @@ std::vector<String> CommandLineParser::Impl::split_range_string(const String& _s
 
     if (begin == true)
     {
-        throw cv::Exception(CV_StsParseError,
+        throw cv::Exception(cv::Error::StsParseError,
                  String("error in split_range_string(")
                  + str
                  + String(", ")

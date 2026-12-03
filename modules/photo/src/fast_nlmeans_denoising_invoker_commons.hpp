@@ -44,14 +44,6 @@
 
 using namespace cv;
 
-// std::isnan is a part of C++11 and it is not supported in MSVS2010/2012
-#if defined _MSC_VER && _MSC_VER < 1800 /* MSVC 2013 */
-#include <float.h>
-namespace std {
-template <typename T> bool isnan(T value) { return _isnan(value) != 0; }
-}
-#endif
-
 template <typename T> struct pixelInfo_
 {
     static const int channels = 1;
@@ -174,7 +166,7 @@ public:
     static inline int calcUpDownDist(T a_up, T a_down, T b_up, T b_down)
     {
         return calcDist<T>(a_down, b_down) - calcDist<T>(a_up, b_up);
-    };
+    }
 
     template <typename T, typename WT>
     static inline WT calcWeight(double dist, const float *h,
@@ -296,7 +288,7 @@ public:
     static inline int calcUpDownDist(T a_up, T a_down, T b_up, T b_down)
     {
         return calcUpDownDist_<T>::f(a_up, a_down, b_up, b_down);
-    };
+    }
 
     template <typename T, typename WT>
     static inline WT calcWeight(double dist, const float *h,

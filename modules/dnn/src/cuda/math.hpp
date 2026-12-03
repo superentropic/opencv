@@ -36,6 +36,13 @@ namespace cv { namespace dnn { namespace cuda4dnn { namespace csl { namespace de
     template <> inline __device__ float min(float x, float y) { return fminf(x, y); }
     template <> inline __device__ double min(double x, double y) { return fmin(x, y); }
 
+    template <class T> __device__ T fmod(T x, T y) { return x % y; }
+    template <> inline __device__ float fmod(float x, float y) { return fmodf(x, y); }
+    template <> inline __device__ double fmod(double x, double y) { return fmod(x, y); }
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 530)
+    template <> inline __device__ half fmod(half x, half y) { return fmodf((float)x, (float)y); }
+#endif
+
     template <class T> __device__ T log1p(T val);
 #if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 530)
     template <> inline __device__ __half log1p(__half val) { return hlog(__half(1) + val); }
@@ -83,7 +90,8 @@ namespace cv { namespace dnn { namespace cuda4dnn { namespace csl { namespace de
     template <> inline __device__ float tanh(float val) { return tanhf(val); }
     template <> inline __device__ double tanh(double val) { return ::tanh(val); }
 
-    template <class T> __device__ T pow(T val, T exp);
+    // caution: overflow warning casting from double to low-bit types
+    template <class T> __device__ T pow(T val, T exp) { return T(::pow(double(val), double(exp))); }
 #if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 530)
     template <> inline __device__ __half pow(__half val, __half exp) { return powf(val, exp); }
 #endif
@@ -253,6 +261,35 @@ namespace cv { namespace dnn { namespace cuda4dnn { namespace csl { namespace de
 
     template <class T> __device__ T fast_sigmoid(T value) { return sigmoid(value); }
     template <> inline __device__ float fast_sigmoid(float value) { return __fdividef(1, 1 + __expf(-value)); }
+
+    constexpr int GPU_WARP_SIZE = 32;
+
+    template <class T>
+    __device__ __forceinline__ T WARP_SHFL(T value, int srcLane, int width = GPU_WARP_SIZE, unsigned int mask = 0xffffffff) {
+        return __shfl_sync(mask, value, srcLane, width);
+    }
+
+    template <class T>
+    __device__ __forceinline__ T WARP_SHFL_XOR(T value, int laneMask, int width = GPU_WARP_SIZE, unsigned int mask = 0xffffffff) {
+        return __shfl_xor_sync(mask, value, laneMask, width);
+    }
+
+    template <class T>
+    __device__ __forceinline__ T WARP_SHFL_DOWN(T value, unsigned int delta, int width = GPU_WARP_SIZE, unsigned int mask = 0xffffffff) {
+        return __shfl_down_sync(mask, value, delta, width);
+    }
+
+    inline int log2_ceil(int value) {
+        int log2_value = 0;
+        while ((1 << log2_value) < value) ++log2_value;
+        return log2_value;
+    }
+
+    __host__ __device__ __forceinline__ int least_pow2_bound(int value) {
+        unsigned int cur = 1;
+        while (cur < static_cast<unsigned int>(value)) cur <<= 1;
+        return static_cast<int>(cur);
+    }
 
 }}}}} /* namespace cv::dnn::cuda4dnn::csl::device */
 

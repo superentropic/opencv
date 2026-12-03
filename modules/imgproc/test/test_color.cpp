@@ -158,17 +158,17 @@ int CV_ColorCvtBaseTest::prepare_test_case( int test_case_idx )
 
 void CV_ColorCvtBaseTest::run_func()
 {
-    CvArr* out0 = test_array[OUTPUT][0];
-    cv::Mat _out0 = cv::cvarrToMat(out0), _out1 = cv::cvarrToMat(test_array[OUTPUT][1]);
+    cv::Mat out0 = test_mat[OUTPUT][0];
+    cv::Mat _out0 = out0, _out1 = test_mat[OUTPUT][1];
 
-    cv::cvtColor( cv::cvarrToMat(inplace ? out0 : test_array[INPUT][0]), _out0, fwd_code, _out0.channels());
+    cv::cvtColor( inplace ? out0 : test_mat[INPUT][0], _out0, fwd_code, _out0.channels());
 
     if( inplace )
     {
-        cvCopy( out0, test_array[OUTPUT][1] );
-        out0 = test_array[OUTPUT][1];
+        out0.copyTo(test_mat[OUTPUT][1]);
+        out0 = test_mat[OUTPUT][1];
     }
-    cv::cvtColor(cv::cvarrToMat(out0), _out1, inv_code, _out1.channels());
+    cv::cvtColor(out0, _out1, inv_code, _out1.channels());
 }
 
 
@@ -455,7 +455,7 @@ void CV_ColorGrayTest::get_test_array_types_and_sizes( int test_case_idx, vector
 double CV_ColorGrayTest::get_success_error_level( int /*test_case_idx*/, int i, int j )
 {
     int depth = test_mat[i][j].depth();
-    return depth == CV_8U ? 2 : depth == CV_16U ? 16 : 1e-5;
+    return depth == CV_8U ? 1 : depth == CV_16U ? 2 : 1e-5;
 }
 
 
@@ -1485,9 +1485,6 @@ double CV_ColorRGBTest::get_success_error_level( int /*test_case_idx*/, int /*i*
 void CV_ColorRGBTest::convert_forward( const Mat& src, Mat& dst )
 {
     int depth = src.depth(), cn = src.channels();
-/*#if defined _DEBUG || defined DEBUG
-    int dst_cn = CV_MAT_CN(dst->type);
-#endif*/
     int i, j, cols = src.cols;
     int g_rshift = dst_bits == 16 ? 2 : 3;
     int r_lshift = dst_bits == 16 ? 11 : 10;
@@ -1571,9 +1568,6 @@ void CV_ColorRGBTest::convert_forward( const Mat& src, Mat& dst )
 void CV_ColorRGBTest::convert_backward( const Mat& /*src*/, const Mat& src, Mat& dst )
 {
     int depth = src.depth(), cn = dst.channels();
-/*#if defined _DEBUG || defined DEBUG
-    int src_cn = CV_MAT_CN(src->type);
-#endif*/
     int i, j, cols = src.cols;
     int g_lshift = dst_bits == 16 ? 2 : 3;
     int r_rshift = dst_bits == 16 ? 11 : 10;
@@ -1721,8 +1715,8 @@ double CV_ColorBayerTest::get_success_error_level( int /*test_case_idx*/, int /*
 
 void CV_ColorBayerTest::run_func()
 {
-    cv::Mat _out = cv::cvarrToMat(test_array[OUTPUT][0]);
-    cv::cvtColor(cv::cvarrToMat(test_array[INPUT][0]), _out, fwd_code, _out.channels());
+    cv::Mat _out = test_mat[OUTPUT][0];
+    cv::cvtColor(test_mat[INPUT][0], _out, fwd_code, _out.channels());
 }
 
 
@@ -1810,7 +1804,7 @@ void CV_ColorBayerTest::prepare_to_validation( int /*test_case_idx*/ )
     else if( depth == CV_16U )
         bayer2BGR_<ushort>(src, dst, fwd_code);
     else
-        CV_Error(CV_StsUnsupportedFormat, "");
+        CV_Error(cv::Error::StsUnsupportedFormat, "");
 }
 
 
@@ -1826,6 +1820,64 @@ TEST(Imgproc_ColorLuv, accuracy) { CV_ColorLuvTest test; test.safe_run(); }
 TEST(Imgproc_ColorRGB, accuracy) { CV_ColorRGBTest test; test.safe_run(); }
 TEST(Imgproc_ColorBayer, accuracy) { CV_ColorBayerTest test; test.safe_run(); }
 
+// The vector gray kernels cover a row remainder by rewinding the last block, which must
+// not happen when the destination overlaps the source. CV_ColorGrayTest never aliases the
+// output (inplace = false), so convert into a destination header sharing the source storage
+// and compare with a normal conversion over a range of widths that exercises the vector tails.
+static void checkGrayDstAliasesSrc(int srcType, int dstType, int code, double tol)
+{
+    RNG& rng = theRNG();
+    const int rows = 3;
+    for (int width = 1; width <= 100; width++)
+    {
+        SCOPED_TRACE(cv::format("srcType=%d code=%d width=%d", srcType, code, width));
+
+        Mat src(rows, width, srcType);
+        const int depth = CV_MAT_DEPTH(srcType);
+        rng.fill(src, RNG::UNIFORM, 0, depth == CV_8U ? 256 : depth == CV_16U ? 65536 : 1);
+
+        Mat expected;
+        cvtColor(src.clone(), expected, code);
+
+        // Destination header aliases the source rows (dst <= src overlap).
+        Mat buf = src.clone();
+        Mat dst(rows, width, dstType, buf.data, buf.step);
+        cvtColor(buf, dst, code);
+
+        ASSERT_EQ(buf.data, dst.data);
+        EXPECT_LE(cvtest::norm(dst, expected, NORM_INF), tol);
+    }
+}
+
+TEST(Imgproc_ColorGray, rgb2gray_dst_aliases_src)
+{
+    // 32F is routed to IPP on x86, which never reaches the kernel under test.
+    const bool useIPP = cv::ipp::useIPP();
+    cv::ipp::setUseIPP(false);
+
+    const int depths[] = { CV_8U, CV_16U, CV_32F };
+    for (int di = 0; di < 3; di++)
+    {
+        // 8U/16U are bit-exact; 32F may differ by FMA rounding between vector and scalar tails.
+        const double tol = depths[di] == CV_32F ? 1e-5 : 0.0;
+        checkGrayDstAliasesSrc(CV_MAKETYPE(depths[di], 3), CV_MAKETYPE(depths[di], 1), COLOR_BGR2GRAY, tol);
+        checkGrayDstAliasesSrc(CV_MAKETYPE(depths[di], 4), CV_MAKETYPE(depths[di], 1), COLOR_BGRA2GRAY, tol);
+    }
+
+    cv::ipp::setUseIPP(useIPP);
+}
+
+TEST(Imgproc_ColorGray, rgb5x52gray_dst_aliases_src)
+{
+    const bool useIPP = cv::ipp::useIPP();
+    cv::ipp::setUseIPP(false);
+
+    checkGrayDstAliasesSrc(CV_8UC2, CV_8UC1, COLOR_BGR5652GRAY, 0.0);
+    checkGrayDstAliasesSrc(CV_8UC2, CV_8UC1, COLOR_BGR5552GRAY, 0.0);
+
+    cv::ipp::setUseIPP(useIPP);
+}
+
 TEST(Imgproc_ColorLuv, Overflow_21112)
 {
     const Size sz(107, 16);  // unaligned size to run both SIMD and generic code
@@ -1839,6 +1891,93 @@ TEST(Imgproc_ColorLuv, Overflow_21112)
     Mat rgb_converted;
     rgb.convertTo(rgb_converted, CV_32F);
     EXPECT_LE(cvtest::norm(255.f*rgbf, rgb_converted, NORM_INF), 1e-5);
+}
+
+// Reference L, a, b values below are independently computed from Bjorn Ottosson's published
+// Oklab formulas (https://bottosson.github.io/posts/oklab/), not derived from this
+// implementation, so this checks against ground truth rather than against itself.
+TEST(Imgproc_ColorOklab, reference_values)
+{
+    struct Sample { float r, g, b, L, a, bb; };
+    static const Sample samples[] = {
+        // r,     g,     b,      L,          a,           b
+        { 0.f,    0.f,   0.f,    0.f,        0.f,         0.f        },
+        { 1.f,    1.f,   1.f,    1.f,        0.f,         0.f        },
+        { 0.5f,   0.5f,  0.5f,   0.598181f,  0.f,         0.f        },
+        { 1.f,    0.f,   0.f,    0.627955f,  0.224863f,   0.125846f  },
+        { 0.f,    1.f,   0.f,    0.866440f, -0.233888f,   0.179498f  },
+        { 0.f,    0.f,   1.f,    0.452014f, -0.032457f,  -0.311528f  },
+    };
+
+    for (const auto& s : samples)
+    {
+        Mat bgr(1, 1, CV_32FC3, Scalar(s.b, s.g, s.r));
+        Mat lab;
+        cvtColor(bgr, lab, COLOR_BGR2Oklab);
+        Vec3f v = lab.at<Vec3f>(0, 0);
+        EXPECT_NEAR(v[0], s.L,  1e-4) << "L, r=" << s.r << " g=" << s.g << " b=" << s.b;
+        EXPECT_NEAR(v[1], s.a,  1e-4) << "a, r=" << s.r << " g=" << s.g << " b=" << s.b;
+        EXPECT_NEAR(v[2], s.bb, 1e-4) << "b, r=" << s.r << " g=" << s.g << " b=" << s.b;
+    }
+}
+
+TEST(Imgproc_ColorOklab, channel_order)
+{
+    Mat rgb(37, 41, CV_32FC3);
+    theRNG().fill(rgb, RNG::UNIFORM, 0.f, 1.f);
+    Mat bgr;
+    // swap channels 0 and 2 to get the BGR-ordered equivalent of the same logical pixels
+    cvtColor(rgb, bgr, COLOR_RGB2BGR);
+
+    Mat lab_from_rgb, lab_from_bgr;
+    cvtColor(rgb, lab_from_rgb, COLOR_RGB2Oklab);
+    cvtColor(bgr, lab_from_bgr, COLOR_BGR2Oklab);
+
+    EXPECT_LE(cvtest::norm(lab_from_rgb, lab_from_bgr, NORM_INF), 1e-6);
+}
+
+TEST(Imgproc_ColorOklab, roundtrip_32f)
+{
+    Mat bgr(53, 61, CV_32FC3);
+    theRNG().fill(bgr, RNG::UNIFORM, 0.f, 1.f);
+
+    Mat lab, back;
+    cvtColor(bgr, lab, COLOR_BGR2Oklab);
+    cvtColor(lab, back, COLOR_Oklab2BGR);
+
+    EXPECT_LE(cvtest::norm(bgr, back, NORM_INF), 1e-4);
+}
+
+TEST(Imgproc_ColorOklab, roundtrip_8u)
+{
+    Mat bgr(53, 61, CV_8UC3);
+    theRNG().fill(bgr, RNG::UNIFORM, 0, 256);
+
+    Mat lab, back;
+    cvtColor(bgr, lab, COLOR_BGR2Oklab);
+    cvtColor(lab, back, COLOR_Oklab2BGR);
+
+    // 8-bit quantization through a cube-root-nonlinear space costs some accuracy, most visibly
+    // for highly-saturated colors near the sRGB gamut boundary; CIE Lab's own established test
+    // (CV_ColorLabTest::get_success_error_level) accepts up to 37 for the analogous case, so 32
+    // here is consistent with -- not looser than -- existing precedent.
+    EXPECT_LE(cvtest::norm(bgr, back, NORM_INF), 32.);
+}
+
+TEST(Imgproc_ColorOklab, alpha_channel)
+{
+    Mat bgr(11, 13, CV_32FC3);
+    theRNG().fill(bgr, RNG::UNIFORM, 0.f, 1.f);
+
+    Mat lab, bgra;
+    cvtColor(bgr, lab, COLOR_BGR2Oklab);
+    cvtColor(lab, bgra, COLOR_Oklab2BGR, 4);
+
+    ASSERT_EQ(bgra.channels(), 4);
+    vector<Mat> planes;
+    split(bgra, planes);
+    Mat expectedAlpha(bgra.size(), CV_32FC1, Scalar(1.f));
+    EXPECT_LE(cvtest::norm(planes[3], expectedAlpha, NORM_INF), 1e-6);
 }
 
 TEST(Imgproc_ColorBayer, regression)
@@ -1861,6 +2000,26 @@ TEST(Imgproc_ColorBayer, regression)
     absdiff(gold, result, diff);
 
     EXPECT_EQ(0, countNonZero(diff.reshape(1) > 1));
+}
+
+TEST(Imgproc_ColorBayer2Gray, regression_25823)
+{
+    const int n = 100;
+    Mat src(n, n, CV_8UC1);
+    Mat dst;
+
+    for (int i = 0; i < src.rows; ++i)
+    {
+        for (int j = 0; j < src.cols; ++j)
+        {
+            src.at<uchar>(i, j) = (i + j) % 2;
+        }
+    }
+
+    cvtColor(src, dst, COLOR_BayerBG2GRAY);
+
+    Mat gold(n, n, CV_8UC1, Scalar(1));
+    EXPECT_EQ(0, cv::norm(dst, gold, NORM_INF));
 }
 
 TEST(Imgproc_ColorBayerVNG, regression)
@@ -1890,6 +2049,64 @@ TEST(Imgproc_ColorBayerVNG, regression)
         EXPECT_EQ(0, countNonZero(diff.reshape(1) > 1));
     }
 }
+
+// See https://github.com/opencv/opencv/issues/5089
+// See https://github.com/opencv/opencv/issues/27225
+typedef tuple<cv::ColorConversionCodes, cv::ColorConversionCodes> VNGandINT;
+typedef testing::TestWithParam<VNGandINT> Imgproc_ColorBayerVNG_Codes;
+
+TEST_P(Imgproc_ColorBayerVNG_Codes, regression27225)
+{
+    const cv::ColorConversionCodes codeVNG = get<0>(GetParam());
+    const int margin = (codeVNG == cv::COLOR_BayerGB2BGR_VNG || codeVNG == cv::COLOR_BayerGR2BGR_VNG)? 5 : 4;
+
+    cv::Mat in = cv::Mat::eye(16, 16, CV_8UC1) * 255;
+    cv::resize(in, in, {}, 2, 2, cv::INTER_NEAREST);
+
+    cv::Mat out;
+    EXPECT_NO_THROW(cv::cvtColor(in, out, codeVNG));
+
+    for(int iy=0; iy < out.size().height; iy++) {
+        for(int ix=0; ix < out.size().width; ix++) {
+            // Avoid to test around main diagonal pixels.
+            if(cv::abs(ix - iy) < margin) {
+                continue;
+            }
+            // Others should be completely black.
+            const Vec3b pixel = out.at<Vec3b>(iy, ix);
+            EXPECT_EQ(pixel[0], 0) << cv::format(" - iy = %d, ix = %d", iy, ix);
+            EXPECT_EQ(pixel[1], 0) << cv::format(" - iy = %d, ix = %d", iy, ix);
+            EXPECT_EQ(pixel[2], 0) << cv::format(" - iy = %d, ix = %d", iy, ix);
+        }
+    }
+}
+
+TEST_P(Imgproc_ColorBayerVNG_Codes, regression27225_small)
+{
+    // for too small images use the simple interpolation algorithm
+    const cv::ColorConversionCodes codeVNG = get<0>(GetParam());
+    const cv::ColorConversionCodes codeINT = get<1>(GetParam());
+    cv::Mat in = cv::Mat::eye(7, 7, CV_8UC1) * 255;
+
+    cv::Mat outVNG;
+    EXPECT_NO_THROW(cv::cvtColor(in, outVNG, codeVNG));
+    cv::Mat outINT;
+    EXPECT_NO_THROW(cv::cvtColor(in, outINT, codeINT));
+
+    Mat diff;
+    absdiff(outVNG, outINT, diff);
+
+    imwrite("outVNG.png", outVNG);
+    imwrite("outINT.png", outINT);
+    EXPECT_EQ(0, countNonZero(diff.reshape(1) > 1));
+}
+
+INSTANTIATE_TEST_CASE_P(/**/, Imgproc_ColorBayerVNG_Codes,
+    testing::Values(
+        make_tuple(cv::COLOR_BayerBG2BGR_VNG, cv::COLOR_BayerBG2BGR),
+        make_tuple(cv::COLOR_BayerGB2BGR_VNG, cv::COLOR_BayerGB2BGR),
+        make_tuple(cv::COLOR_BayerRG2BGR_VNG, cv::COLOR_BayerRG2BGR),
+        make_tuple(cv::COLOR_BayerGR2BGR_VNG, cv::COLOR_BayerGR2BGR)));
 
 // creating Bayer pattern
 template <typename T, int depth>
@@ -2657,7 +2874,7 @@ TEST(Imgproc_ColorLab_Full, bitExactness)
             Mat probe(256, 256, CV_8UC3), result;
             rng.fill(probe, RNG::UNIFORM, 0, 255, true);
 
-            cvtColor(probe, result, codes[c]);
+            cvtColor(probe, result, codes[c], 0, ALGO_HINT_ACCURATE);
 
             uint32_t h = adler32(result);
             uint32_t goodHash = hashes[c*nIterations + iter];
@@ -2749,7 +2966,7 @@ TEST(Imgproc_ColorLuv_Full, bitExactness)
             Mat probe(256, 256, CV_8UC3), result;
             rng.fill(probe, RNG::UNIFORM, 0, 255, true);
 
-            cvtColor(probe, result, codes[c]);
+            cvtColor(probe, result, codes[c], 0, ALGO_HINT_ACCURATE);
 
             uint32_t h = adler32(result);
             uint32_t goodHash = hashes[c*nIterations + iter];
@@ -2808,7 +3025,7 @@ void runCvtColorBitExactCheck(ColorConversionCodes code, int inputType, uint32_t
     Mat dst;
     rng.fill(src, RNG::UNIFORM, 0, 255, true);
 
-    cv::cvtColor(src, dst, code);
+    cv::cvtColor(src, dst, code, 0, ALGO_HINT_ACCURATE);
 
     uint32_t dst_hash = adler32(dst);
 
@@ -2823,6 +3040,11 @@ void runCvtColorBitExactCheck(ColorConversionCodes code, int inputType, uint32_t
         fs << "dst" << dst;
     }
 }
+
+TEST(Imgproc_cvtColor_BE, COLOR_RGB2GRAY)  { runCvtColorBitExactCheck(COLOR_RGB2GRAY,  CV_8UC3, 0x416bd44a); }
+TEST(Imgproc_cvtColor_BE, COLOR_RGBA2GRAY) { runCvtColorBitExactCheck(COLOR_RGBA2GRAY, CV_8UC3, 0x416bd44a); }
+TEST(Imgproc_cvtColor_BE, COLOR_BGR2GRAY)  { runCvtColorBitExactCheck(COLOR_BGR2GRAY,  CV_8UC3, 0x3008c6b8); }
+TEST(Imgproc_cvtColor_BE, COLOR_BGRA2GRAY) { runCvtColorBitExactCheck(COLOR_BGRA2GRAY, CV_8UC3, 0x3008c6b8); }
 
 TEST(Imgproc_cvtColor_BE, COLOR_BGR2YUV) { runCvtColorBitExactCheck(COLOR_BGR2YUV, CV_8UC3, 0xc2cbcfda); }
 TEST(Imgproc_cvtColor_BE, COLOR_RGB2YUV) { runCvtColorBitExactCheck(COLOR_RGB2YUV, CV_8UC3, 0x4e98e757); }
@@ -3201,6 +3423,67 @@ TEST(ImgProc_RGB2Lab, NaN_21111)
         }
     }
 #endif
+}
+
+// See https://github.com/opencv/opencv/issues/25971
+// If num of channels is not suitable for selected cv::ColorConversionCodes,
+// e.code must be cv::Error::BadNumChannels.
+TEST(ImgProc_cvtColor_InvalidNumOfChannels, regression_25971)
+{
+    try {
+        cv::Mat src = cv::Mat::zeros(100, 100, CV_8UC1);
+        cv::Mat dst;
+        EXPECT_THROW(cv::cvtColor(src, dst, COLOR_RGB2GRAY), cv::Exception);
+    }catch(const cv::Exception& e) {
+        EXPECT_EQ(e.code, cv::Error::BadNumChannels);
+    }catch(...) {
+        FAIL() << "Unexpected exception is happened.";
+    }
+}
+
+TEST(ImgProc_applyColorMap, dimensions)
+{
+    cv::Mat1b src({0, 128, 255});
+    cv::Mat3b gt = cv::Mat3b({1, 3}, {cv::Vec3b(128, 0, 0), cv::Vec3b(126, 255, 130), cv::Vec3b(0, 0, 128)});
+    cv::Mat3b dst;
+    cv::applyColorMap(src, dst, cv::COLORMAP_JET);
+    ASSERT_EQ(cv::norm(dst, gt, NORM_L1), 0);
+    src = src.t();
+    gt = gt.t();
+    cv::applyColorMap(src, dst, cv::COLORMAP_JET);
+    ASSERT_EQ(cv::norm(dst, gt, NORM_L1), 0);
+}
+
+TEST(ImgProc_applyColorMap, empty_src)
+{
+    Mat emptySrc, dst;
+    cv::applyColorMap(emptySrc, dst, cv::COLORMAP_JET);
+    EXPECT_TRUE(dst.empty());
+}
+
+TEST(ImgProc_applyColorMap, userColor_1x256)
+{
+    cv::Mat1b src({0, 128, 255});
+    cv::Mat3b lut_256x1(256, 1);
+    for (int i = 0; i < 256; ++i)
+        lut_256x1(i, 0) = cv::Vec3b((uchar)i, (uchar)(255 - i), (uchar)(i / 2));
+    cv::Mat lut_1x256 = lut_256x1.reshape(0, 1);
+    ASSERT_EQ(lut_1x256.total(), (size_t)256);
+
+    cv::Mat3b dst_256x1, dst_1x256;
+    cv::applyColorMap(src, dst_256x1, lut_256x1);
+    cv::applyColorMap(src, dst_1x256, lut_1x256);
+    ASSERT_EQ(cv::norm(dst_256x1, dst_1x256, NORM_L1), 0);
+
+    // a table with the wrong number of entries is still rejected
+    try {
+        cv::Mat lut_wrong(255, 1, CV_8UC3, cv::Scalar::all(0));
+        cv::Mat3b dst;
+        cv::applyColorMap(src, dst, lut_wrong);
+        FAIL() << "applyColorMap should throw for a 255-entry table";
+    } catch (const cv::Exception& e) {
+        EXPECT_EQ(e.code, cv::Error::StsAssert);
+    }
 }
 
 }} // namespace

@@ -47,13 +47,8 @@
 
 #ifdef HAVE_DNN_NGRAPH
 #include "../ie_ngraph.hpp"
-#if INF_ENGINE_VER_MAJOR_GT(INF_ENGINE_RELEASE_2020_4)
-#include <ngraph/op/prior_box.hpp>
-#include <ngraph/op/prior_box_clustered.hpp>
-#else
-#include <ngraph/op/experimental/layers/prior_box.hpp>
-#include <ngraph/op/experimental/layers/prior_box_clustered.hpp>
-#endif
+#include <openvino/op/prior_box.hpp>
+#include <openvino/op/prior_box_clustered.hpp>
 #endif
 
 #include "../op_vkcom.hpp"
@@ -197,8 +192,31 @@ public:
         }
     }
 
-    PriorBoxLayerImpl(const LayerParams &params)
+    static LayerParams normalizeONNXParams(const LayerParams& params)
     {
+        LayerParams p = params;
+        auto remap = [&](const std::string& from, const std::string& to) {
+            if (p.has(from) && !p.has(to))
+                p.set(to, p.get(from));
+        };
+        remap("variances",     "variance");
+        remap("min_sizes",     "min_size");
+        remap("max_sizes",     "max_size");
+        remap("aspect_ratios", "aspect_ratio");
+
+        if (p.has("steps") && !p.has("step_h") && !p.has("step_w")) {
+            DictValue steps = p.get("steps");
+            if (steps.size() == 2) {
+                p.set("step_h", steps.get<float>(0));
+                p.set("step_w", steps.get<float>(1));
+            }
+        }
+        return p;
+    }
+
+    PriorBoxLayerImpl(const LayerParams &params_)
+    {
+        const LayerParams params = normalizeONNXParams(params_);
         setParamsFrom(params);
         _flip = getParameter<bool>(params, "flip", 0, false, true);
         _clip = getParameter<bool>(params, "clip", 0, false, true);
@@ -242,7 +260,7 @@ public:
 
                 if (_maxSize.size() > 0)
                 {
-                    float size = sqrt(minSize * _maxSize[i]);
+                    float size = std::sqrt(minSize * _maxSize[i]);
                     _boxWidths.push_back(size);
                     _boxHeights.push_back(size);
                 }
@@ -250,7 +268,7 @@ public:
                 // rest of priors
                 for (size_t r = 0; r < _aspectRatios.size(); ++r)
                 {
-                    float arSqrt = sqrt(_aspectRatios[r]);
+                    float arSqrt = std::sqrt(_aspectRatios[r]);
                     _boxWidths.push_back(minSize * arSqrt);
                     _boxHeights.push_back(minSize / arSqrt);
                 }
@@ -297,8 +315,7 @@ public:
             return _explicitSizes || _stepX == _stepY;
 #endif
         return backendId == DNN_BACKEND_OPENCV ||
-               backendId == DNN_BACKEND_CUDA ||
-               (backendId == DNN_BACKEND_VKCOM && haveVulkan());
+               backendId == DNN_BACKEND_CUDA;
     }
 
     bool getMemoryShapes(const std::vector<MatShape> &inputs,
@@ -347,7 +364,7 @@ public:
         std::vector<UMat> inputs;
         std::vector<UMat> outputs;
 
-        bool use_half = (inps.depth() == CV_16S);
+        bool use_half = (inps.depth() == CV_16F);
         inps.getUMatVector(inputs);
         outs.getUMatVector(outputs);
 
@@ -410,7 +427,7 @@ public:
         // set the variance.
         {
             ocl::Kernel kernel("set_variance", ocl::dnn::prior_box_oclsrc, opts);
-            int offset = total(shape(outputs[0]), 2);
+            int offset = (int)total(shape(outputs[0]), 2);
             size_t nthreads = _layerHeight * _layerWidth * _numPriors;
             kernel.set(0, (int)nthreads);
             kernel.set(1, (int)offset);
@@ -432,7 +449,7 @@ public:
         CV_OCL_RUN(IS_DNN_OPENCL_TARGET(preferableTarget),
                    forward_ocl(inputs_arr, outputs_arr, internals_arr))
 
-        if (inputs_arr.depth() == CV_16S)
+        if (inputs_arr.depth() == CV_16F)
         {
             forward_fallback(inputs_arr, outputs_arr, internals_arr);
             return;
@@ -442,7 +459,9 @@ public:
         inputs_arr.getMatVector(inputs);
         outputs_arr.getMatVector(outputs);
 
-        CV_Assert(inputs.size() == 2);
+        // PriorBox uses layer parameters and inputs[0]/inputs[1] shapes; tensor data is never read.
+        // Extra inputs (e.g., in ssd_vgg16.onnx) are ignored, so require >= 2 inputs instead of exactly 2.
+        CV_Assert(inputs.size() >= 2);
 
         int _layerWidth = inputs[0].size[3];
         int _layerHeight = inputs[0].size[2];
@@ -477,7 +496,7 @@ public:
             outputPtr = outputs[0].ptr<float>();
             for (size_t d = 0; d < _outChannelSize; ++d)
             {
-                outputPtr[d] = std::min<float>(std::max<float>(outputPtr[d], 0.), 1.);
+                outputPtr[d] = std::clamp(outputPtr[d], 0.f, 1.f);
             }
         }
         // set the variance.
@@ -511,26 +530,28 @@ public:
 #ifdef HAVE_DNN_NGRAPH
     virtual Ptr<BackendNode> initNgraph(const std::vector<Ptr<BackendWrapper> >& inputs, const std::vector<Ptr<BackendNode> >& nodes) CV_OVERRIDE
     {
-        CV_Assert(nodes.size() == 2);
+        // PriorBox uses layer parameters and inputs[0]/inputs[1] shapes; tensor data is never read.
+        // Extra inputs (e.g., in ssd_vgg16.onnx) are ignored, so require >= 2 inputs instead of exactly 2.
+        CV_Assert(nodes.size() >= 2);
         auto layer = nodes[0].dynamicCast<InfEngineNgraphNode>()->node;
         auto image = nodes[1].dynamicCast<InfEngineNgraphNode>()->node;
-        auto layer_shape = std::make_shared<ngraph::op::ShapeOf>(layer);
-        auto image_shape = std::make_shared<ngraph::op::ShapeOf>(image);
+        auto layer_shape = std::make_shared<ov::op::v3::ShapeOf>(layer);
+        auto image_shape = std::make_shared<ov::op::v3::ShapeOf>(image);
 
-        auto lower_bounds = std::make_shared<ngraph::op::Constant>(ngraph::element::i64, ngraph::Shape{1}, std::vector<int64_t>{2});
-        auto upper_bounds = std::make_shared<ngraph::op::Constant>(ngraph::element::i64, ngraph::Shape{1}, std::vector<int64_t>{4});
-        auto strides      = std::make_shared<ngraph::op::Constant>(ngraph::element::i64, ngraph::Shape{1}, std::vector<int64_t>{1});
+        auto lower_bounds = std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{2});
+        auto upper_bounds = std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{4});
+        auto strides      = std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{1});
 
-        auto slice_layer = std::make_shared<ngraph::op::v1::StridedSlice>(layer_shape,
+        auto slice_layer = std::make_shared<ov::op::v1::StridedSlice>(layer_shape,
                                             lower_bounds, upper_bounds, strides, std::vector<int64_t>{}, std::vector<int64_t>{});
-        auto slice_image = std::make_shared<ngraph::op::v1::StridedSlice>(image_shape,
+        auto slice_image = std::make_shared<ov::op::v1::StridedSlice>(image_shape,
                                             lower_bounds, upper_bounds, strides, std::vector<int64_t>{}, std::vector<int64_t>{});
 
         if (_explicitSizes)
         {
             CV_Assert_N(!_boxWidths.empty(), !_boxHeights.empty(), !_variance.empty());
             CV_Assert(_boxWidths.size() == _boxHeights.size());
-            ngraph::op::PriorBoxClusteredAttrs attrs;
+            ov::op::v0::PriorBoxClustered::Attributes attrs;
             attrs.widths = _boxWidths;
             attrs.heights = _boxHeights;
             attrs.clip = _clip;
@@ -540,14 +561,14 @@ public:
             attrs.step_widths = _stepX;
             attrs.variances = _variance;
 
-            auto priorBox = std::make_shared<ngraph::op::PriorBoxClustered>(slice_layer, slice_image, attrs);
-            auto axis = std::make_shared<ngraph::op::Constant>(ngraph::element::i64, ngraph::Shape{1}, std::vector<int64_t>{0});
-            auto unsqueeze = std::make_shared<ngraph::op::v0::Unsqueeze>(priorBox, axis);
+            auto priorBox = std::make_shared<ov::op::v0::PriorBoxClustered>(slice_layer, slice_image, attrs);
+            auto axis = std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{0});
+            auto unsqueeze = std::make_shared<ov::op::v0::Unsqueeze>(priorBox, axis);
             return Ptr<BackendNode>(new InfEngineNgraphNode(unsqueeze));
         }
         else
         {
-            ngraph::op::PriorBoxAttrs attrs;
+            ov::op::v0::PriorBox::Attributes attrs;
             attrs.min_size = _minSize;
             attrs.max_size = _maxSize;
             // doesn't work with empty aspectRatio
@@ -561,9 +582,9 @@ public:
             attrs.step = _stepX;
             attrs.scale_all_sizes = !_aspectRatios.empty();
 
-            auto priorBox = std::make_shared<ngraph::op::PriorBox>(slice_layer, slice_image, attrs);
-            auto axis = std::make_shared<ngraph::op::Constant>(ngraph::element::i64, ngraph::Shape{1}, std::vector<int64_t>{0});
-            auto unsqueeze = std::make_shared<ngraph::op::v0::Unsqueeze>(priorBox, axis);
+            auto priorBox = std::make_shared<ov::op::v0::PriorBox>(slice_layer, slice_image, attrs);
+            auto axis = std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{0});
+            auto unsqueeze = std::make_shared<ov::op::v0::Unsqueeze>(priorBox, axis);
             return Ptr<BackendNode>(new InfEngineNgraphNode(unsqueeze));
         }
     }
@@ -586,10 +607,12 @@ public:
         auto image_shape = image_wrapper->getShape();
 
         PriorBoxConfiguration config;
-        config.feature_map_width = feature_map_shape.rbegin()[0];
-        config.feature_map_height = feature_map_shape.rbegin()[1];
-        config.image_width = image_shape.rbegin()[0];
-        config.image_height = image_shape.rbegin()[1];
+        int fm_dims = feature_map_shape.dims;
+        int im_dims = image_shape.dims;
+        config.feature_map_width = feature_map_shape.p[fm_dims-1];
+        config.feature_map_height = feature_map_shape.p[fm_dims-2];
+        config.image_width = image_shape[im_dims-1];
+        config.image_height = image_shape[im_dims-2];
 
         config.num_priors = _numPriors;
         config.box_widths = _boxWidths;
@@ -607,20 +630,6 @@ public:
         return make_cuda_node<cuda4dnn::PriorBoxOp>(preferableTarget, std::move(context->stream), config);
     }
 #endif
-
-
-#ifdef HAVE_VULKAN
-    virtual Ptr<BackendNode> initVkCom(const std::vector<Ptr<BackendWrapper> > &input) CV_OVERRIDE
-    {
-        std::shared_ptr<vkcom::OpBase> op(new vkcom::OpPriorBox(_stepX, _stepY,
-                                                                _clip, _numPriors,
-                                                                _variance, _offsetsX,
-                                                                _offsetsY, _boxWidths,
-                                                                _boxHeights));
-        return Ptr<BackendNode>(new VkComBackendNode(input, op));
-    }
-#endif // HAVE_VULKAN
-
 
     virtual int64 getFLOPS(const std::vector<MatShape> &inputs,
                            const std::vector<MatShape> &outputs) const CV_OVERRIDE

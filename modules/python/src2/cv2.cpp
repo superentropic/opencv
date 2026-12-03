@@ -2,6 +2,14 @@
 // https://numpy.org/doc/1.17/reference/c-api.array.html#importing-the-api
 #define PY_ARRAY_UNIQUE_SYMBOL opencv_ARRAY_API
 
+#if defined(__clang__)
+#pragma clang diagnostic ignored "-Wunknown-warning-option"
+#pragma clang diagnostic ignored "-Wcast-function-type-strict"
+#elif defined(__GNUC__)
+#pragma GCC diagnostic ignored "-Wpragmas"
+#pragma GCC diagnostic ignored "-Wcast-function-type-strict"
+#endif
+
 #include "cv2.hpp"
 
 #include "opencv2/opencv_modules.hpp"
@@ -9,8 +17,6 @@
 #include "opencv2/core/utils/logger.hpp"
 
 #include "pyopencv_generated_include.h"
-#include "opencv2/core/types_c.h"
-
 
 #include "cv2_util.hpp"
 #include "cv2_numpy.hpp"
@@ -45,6 +51,12 @@ typedef std::vector<DMatch> vector_DMatch;
 typedef std::vector<String> vector_String;
 typedef std::vector<std::string> vector_string;
 typedef std::vector<Scalar> vector_Scalar;
+#ifdef HAVE_OPENCV_OBJDETECT
+typedef std::vector<aruco::Dictionary> vector_Dictionary;
+#endif // HAVE_OPENCV_OBJDETECT
+#ifdef HAVE_OPENCV_GEOMETRY
+typedef std::vector<MSTEdge> vector_MSTEdge;
+#endif // HAVE_OPENCV_GEOMETRY
 
 typedef std::vector<std::vector<char> > vector_vector_char;
 typedef std::vector<std::vector<Point> > vector_vector_Point;
@@ -106,13 +118,34 @@ static PyObject* pycvRegisterMatType(PyObject *self, PyObject *value)
     Py_RETURN_NONE;
 }
 
+static PyObject* pycvSetUseExactNumpyDtypes(PyObject*, PyObject* value)
+{
+    int flag = PyObject_IsTrue(value);
+    if (flag < 0)
+        return NULL;
+    setUseExactNumpyDtypes(flag != 0);
+    Py_RETURN_NONE;
+}
+
+static PyObject* pycvUseExactNumpyDtypes(PyObject*, PyObject*)
+{
+    return PyBool_FromLong(useExactNumpyDtypes());
+}
+
 static PyMethodDef special_methods[] = {
   {"_registerMatType", (PyCFunction)(pycvRegisterMatType), METH_O, "_registerMatType(cv.Mat) -> None (Internal)"},
   {"redirectError", CV_PY_FN_WITH_KW(pycvRedirectError), "redirectError(onError) -> None"},
+  {"setUseExactNumpyDtypes", (PyCFunction)(pycvSetUseExactNumpyDtypes), METH_O,
+   "setUseExactNumpyDtypes(flag) -> None\n. Keep output bfloat16 / float8 arrays at their exact dtype "
+   "(registered by the ml_dtypes package, which must be imported) instead of widening them "
+   "to float32. Off by default. Input arrays are accepted regardless of this flag. "
+   "The flag is process-wide: set it in the application, libraries should not change it."},
+  {"useExactNumpyDtypes", (PyCFunction)(pycvUseExactNumpyDtypes), METH_NOARGS,
+   "useExactNumpyDtypes() -> retval"},
 #ifdef HAVE_OPENCV_HIGHGUI
   {"createTrackbar", (PyCFunction)pycvCreateTrackbar, METH_VARARGS, "createTrackbar(trackbarName, windowName, value, count, onChange) -> None"},
   {"createButton", CV_PY_FN_WITH_KW(pycvCreateButton), "createButton(buttonName, onChange [, userData, buttonType, initialButtonState]) -> None"},
-  {"setMouseCallback", CV_PY_FN_WITH_KW(pycvSetMouseCallback), "setMouseCallback(windowName, onMouse [, param]) -> None"},
+  {"setMouseCallback", CV_PY_FN_WITH_KW(pycvSetMouseCallback), "setMouseCallback(window_name, on_mouse [, param]) -> None"},
 #endif
 #ifdef HAVE_OPENCV_DNN
   {"dnn_registerLayer", CV_PY_FN_WITH_KW(pyopencv_cv_dnn_registerLayer), "registerLayer(type, class) -> None"},
@@ -223,7 +256,7 @@ static PyObject* createSubmodule(PyObject* parent_module, const std::string& nam
             }
             /// Populates parent module dictionary. Submodule lifetime should be managed
             /// by the global modules dictionary and parent module dictionary, so Py_DECREF after
-            /// successfull call to the `PyDict_SetItemString` is redundant.
+            /// successful call to the `PyDict_SetItemString` is redundant.
             if (PyDict_SetItemString(parent_module_dict, submodule_name.c_str(), submodule) < 0) {
                 return PyErr_Format(PyExc_ImportError,
                     "Can't register a submodule '%s' (full name: '%s')",
@@ -284,6 +317,7 @@ static bool init_submodule(PyObject * root, const char * name, PyMethodDef * met
 static inline
 bool registerTypeInModuleScope(PyObject* module, const char* type_name, PyObject* type_obj)
 {
+    Py_INCREF(type_obj); /// Give PyModule_AddObject a reference to steal.
     if (PyModule_AddObject(module, type_name, type_obj) < 0)
     {
         PyErr_Format(PyExc_ImportError,
@@ -541,11 +575,26 @@ static bool init_body(PyObject * m)
     PUBLISH(CV_16SC2);
     PUBLISH(CV_16SC3);
     PUBLISH(CV_16SC4);
+    PUBLISH(CV_32U);
+    PUBLISH(CV_32UC1);
+    PUBLISH(CV_32UC2);
+    PUBLISH(CV_32UC3);
+    PUBLISH(CV_32UC4);
     PUBLISH(CV_32S);
     PUBLISH(CV_32SC1);
     PUBLISH(CV_32SC2);
     PUBLISH(CV_32SC3);
     PUBLISH(CV_32SC4);
+    PUBLISH(CV_64U);
+    PUBLISH(CV_64UC1);
+    PUBLISH(CV_64UC2);
+    PUBLISH(CV_64UC3);
+    PUBLISH(CV_64UC4);
+    PUBLISH(CV_64S);
+    PUBLISH(CV_64SC1);
+    PUBLISH(CV_64SC2);
+    PUBLISH(CV_64SC3);
+    PUBLISH(CV_64SC4);
     PUBLISH(CV_32F);
     PUBLISH(CV_32FC1);
     PUBLISH(CV_32FC2);
@@ -556,6 +605,31 @@ static bool init_body(PyObject * m)
     PUBLISH(CV_64FC2);
     PUBLISH(CV_64FC3);
     PUBLISH(CV_64FC4);
+    PUBLISH(CV_16F);
+    PUBLISH(CV_16FC1);
+    PUBLISH(CV_16FC2);
+    PUBLISH(CV_16FC3);
+    PUBLISH(CV_16FC4);
+    PUBLISH(CV_Bool);
+    PUBLISH(CV_BoolC1);
+    PUBLISH(CV_BoolC2);
+    PUBLISH(CV_BoolC3);
+    PUBLISH(CV_BoolC4);
+    PUBLISH(CV_16BF);
+    PUBLISH(CV_16BFC1);
+    PUBLISH(CV_16BFC2);
+    PUBLISH(CV_16BFC3);
+    PUBLISH(CV_16BFC4);
+    PUBLISH(CV_8F_E4M3FN);
+    PUBLISH(CV_8F_E4M3FNC1);
+    PUBLISH(CV_8F_E4M3FNC2);
+    PUBLISH(CV_8F_E4M3FNC3);
+    PUBLISH(CV_8F_E4M3FNC4);
+    PUBLISH(CV_8F_E4M3FNUZ);
+    PUBLISH(CV_8F_E4M3FNUZC1);
+    PUBLISH(CV_8F_E4M3FNUZC2);
+    PUBLISH(CV_8F_E4M3FNUZC3);
+    PUBLISH(CV_8F_E4M3FNUZC4);
 #undef PUBLISH_
 #undef PUBLISH
 

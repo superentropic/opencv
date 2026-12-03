@@ -5,6 +5,7 @@
 #include "../precomp.hpp"
 #include "layers_common.hpp"
 #include "../op_timvx.hpp"
+#include "../ie_ngraph.hpp"
 
 #include <opencv2/dnn/shape_utils.hpp>
 #include <iostream>
@@ -17,8 +18,6 @@ namespace dnn
 class ActivationLayerInt8Impl CV_FINAL : public ActivationLayerInt8
 {
 public:
-    int input_zp, output_zp;
-    float input_sc, output_sc;
     float slope = 0.0f;
 
 #ifdef HAVE_TIMVX
@@ -29,20 +28,30 @@ public:
         setParamsFrom(params);
         activationLUT = !blobs.empty() ? blobs[0] : Mat();
 
-        input_zp = params.get<int>("input_zeropoint");
-        input_sc = params.get<float>("input_scale");
-        output_zp = params.get<int>("zeropoints");
-        output_sc = params.get<float>("scales");
+        input_zp = params.get<int>("input_zeropoint", 0);
+        input_sc = params.get<float>("input_scale", 1.0f);
+        output_zp = params.get<int>("zeropoints", 0);
+        output_sc = params.get<float>("scales", 1.0f);
 
         if (params.has("slope"))
         {
             slope = params.get<float>("slope");
         }
+    }
+
+    ActivationLayerInt8Impl(const ActivationInt8Params &p)
+    {
+        name = p.name;
+        type = p.activationType;
+        input_sc = p.input_sc;
+        input_zp = p.input_zp;
+        output_sc = p.output_sc;
+        output_zp = p.output_zp;
+        activationLUT = p.activationLUT;
 
 #ifdef HAVE_TIMVX
         tvActType = getTimVXActType(type);
 #endif
-
     }
 
     virtual bool supportBackend(int backendId) CV_OVERRIDE
@@ -56,7 +65,7 @@ public:
             return tvActType != tvActNotSupported;
         }
 #endif
-        return backendId == DNN_BACKEND_OPENCV;
+        return backendId == DNN_BACKEND_OPENCV || backendId == DNN_BACKEND_INFERENCE_ENGINE_NGRAPH;
     }
 
     bool getMemoryShapes(const std::vector<MatShape> &inputs,
@@ -244,6 +253,44 @@ public:
         return Ptr<BackendNode>();
     }
 
+#ifdef HAVE_DNN_NGRAPH
+    virtual Ptr<BackendNode> initNgraph(const std::vector<Ptr<BackendWrapper> > &inputs,
+                                        const std::vector<Ptr<BackendNode> >& nodes) CV_OVERRIDE
+    {
+        auto input = nodes[0].dynamicCast<InfEngineNgraphNode>()->node;
+
+        input = ngraphDequantize(input, input_sc, input_zp);
+
+        ov::Output<ov::Node> res;
+        if (type == "ReLU6Int8") {
+            res = std::make_shared<ov::op::v0::Clamp>(input, 0.0f, 6.0f);
+        } else if (type == "ReLUInt8") {
+            if (slope) {
+                auto param = std::make_shared<ov::op::v0::Constant>(ov::element::f32, ov::Shape{1}, &slope);
+                res = std::make_shared<ov::op::v0::PRelu>(input, param);
+            } else {
+                res = std::make_shared<ov::op::v0::Relu>(input);
+            }
+        } else if (type == "ELUInt8") {
+            res = std::make_shared<ov::op::v0::Elu>(input, 1.0f);
+        } else if (type == "MishInt8") {
+            res = std::make_shared<ov::op::v4::Mish>(input);
+        } else if (type == "HardSwishInt8") {
+            res = std::make_shared<ov::op::v4::HSwish>(input);
+        } else if (type == "AbsValInt8") {
+            res = std::make_shared<ov::op::v0::Abs>(input);
+        } else if (type == "SigmoidInt8") {
+            res = std::make_shared<ov::op::v0::Sigmoid>(input);
+        } else {
+            CV_Error(Error::StsNotImplemented, type + " activation with OpenVINO");
+        }
+
+        res = ngraphQuantize(res, output_sc, output_zp);
+
+        return new InfEngineNgraphNode(res);
+    }
+#endif  // HAVE_DNN_NGRAPH
+
     void forward(InputArrayOfArrays inputs_arr, OutputArrayOfArrays outputs_arr, OutputArrayOfArrays internals_arr) CV_OVERRIDE
     {
         CV_TRACE_FUNCTION();
@@ -260,9 +307,23 @@ public:
                 const int nstripes = getNumThreads();
                 Mat &dst = outputs[i];
                 CV_Assert(src.size == dst.size && src.type() == dst.type() &&
-                          src.isContinuous() && dst.isContinuous() && src.type() == CV_8S);
+                          src.isContinuous() && dst.isContinuous() &&
+                          (src.type() == CV_8S || src.type() == CV_8U));
 
-                Activation::run(src, activationLUT, dst, nstripes);
+                if (src.type() == CV_8S) {
+                    Activation::run(src, activationLUT, dst, nstripes);
+                } else {
+                    const uint8_t* table = activationLUT.ptr<uint8_t>();
+                    const uint8_t* srcptr = src.ptr<uint8_t>();
+                    uint8_t* dstptr = dst.ptr<uint8_t>();
+                    int total = (int)src.total();
+                    parallel_for_(Range(0, nstripes), [&](const Range& r) {
+                        int start = (int)((size_t)r.start * total / nstripes);
+                        int end   = (int)((size_t)r.end   * total / nstripes);
+                        for (int j = start; j < end; j++)
+                            dstptr[j] = table[srcptr[j]];
+                    }, nstripes);
+                }
             }
             else
             {
@@ -316,10 +377,14 @@ public:
 
     }
 
-    Mat activationLUT;
 };
 
 Ptr<ActivationLayerInt8> ActivationLayerInt8::create(const LayerParams& params)
+{
+    return Ptr<ActivationLayerInt8>(new ActivationLayerInt8Impl(params));
+}
+
+Ptr<ActivationLayerInt8> ActivationLayerInt8::create(const ActivationInt8Params& params)
 {
     return Ptr<ActivationLayerInt8>(new ActivationLayerInt8Impl(params));
 }

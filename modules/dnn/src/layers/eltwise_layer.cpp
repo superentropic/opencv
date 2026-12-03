@@ -43,7 +43,6 @@
 #include "../precomp.hpp"
 #include "layers_common.hpp"
 #include "../op_cuda.hpp"
-#include "../op_halide.hpp"
 #include "../op_inf_engine.hpp"
 #include "../ie_ngraph.hpp"
 #include "../op_cann.hpp"
@@ -106,7 +105,7 @@ public:
         if (params.has("operation"))
         {
             String operation = toLowerCase(params.get<String>("operation"));
-            if (operation == "prod")
+            if (operation == "prod" || operation == "mul")
                 op = PROD;
             else if (operation == "sum")
                 op = SUM;
@@ -183,9 +182,7 @@ public:
             return channelsModeInput == ELTWISE_CHANNNELS_SAME;
         }
 
-        return backendId == DNN_BACKEND_OPENCV ||
-               (backendId == DNN_BACKEND_HALIDE && op != DIV)  // TODO: not implemented, see PR #15811
-               ;
+        return backendId == DNN_BACKEND_OPENCV;
     }
 
     bool getMemoryShapes(const std::vector<MatShape> &inputs,
@@ -194,19 +191,23 @@ public:
                          std::vector<MatShape> &internals) const CV_OVERRIDE
     {
         CV_Assert(inputs.size() >= 2);
-        CV_Assert(inputs[0].size() >= 2);
+        if (inputs[0].size() == 0){
+            outputs.assign(1, inputs[0]);
+            return false;
+        }
+        CV_Assert(inputs[0].size() >= 1);
         CV_Assert(coeffs.size() == 0 || coeffs.size() == inputs.size());
         CV_Assert(op == SUM || coeffs.size() == 0);
 
         int dims = inputs[0].size();
         // Number of channels in output shape is determined by the first input tensor.
         bool variableChannels = false;
-        int numChannels = inputs[0][1];
+        int numChannels = (dims == 1) ? inputs[0][0] : inputs[0][1];
         for (size_t i = 1; i < inputs.size(); i++)
         {
             CV_Assert(inputs[0][0] == inputs[i][0]);  // batch sizes are equal
 
-            int input_channels = inputs[i][1];
+            int input_channels = (dims == 1) ? inputs[i][0] : inputs[i][1];
             if (numChannels != input_channels)
                 variableChannels = true;
 
@@ -236,15 +237,15 @@ public:
         outputChannels = numChannels;
 
         outputs.assign(1, inputs[0]);
-        outputs[0][1] = numChannels;
+        outputs[0][(dims == 1) ? 0 : 1] = numChannels;
 
-        if (dims > 2)
+        if (dims >= 1)
         {
             size_t vecIdx = 0;
             bool isVecFound = false;
             for (size_t i = 0; i < inputs.size(); i++)
             {
-                bool allOnes = isAllOnes(inputs[i], 2, dims);
+                bool allOnes = isAllOnes(inputs[i], (dims != 1) ? 2 : 1, dims);
                 if (!allOnes && !isVecFound)
                 {
                     vecIdx = i;
@@ -279,8 +280,8 @@ public:
 
         for (size_t i = 0; i < inputs.size(); i++)
         {
-            MatShape inpShape = shape(inputs[i].size);
-            if (isAllOnes(inpShape, 2, inputs[i].dims))
+            MatShape inpShape = inputs[i].shape();
+            if (isAllOnes(inpShape, 0, inputs[i].dims))
             {
                 hasVecInput = true;
                 return;
@@ -313,11 +314,14 @@ public:
                         int nstripes)
         {
             const EltwiseOp op = self.op;
-            CV_Check(dst.dims, 1 < dst.dims && dst.dims <= 5, ""); CV_CheckTypeEQ(dst.type(), CV_32FC1, ""); CV_Assert(dst.isContinuous());
+            CV_Check(dst.dims, 0 <= dst.dims && dst.dims <= 5, "");
+            CV_CheckTypeEQ(dst.type(), CV_32FC1, "");
+            CV_Assert(dst.isContinuous());
             CV_Assert(self.coeffs.empty() || self.coeffs.size() == (size_t)nsrcs);
             CV_CheckGE(nsrcs, 2, "");
 
-            CV_Assert(self.outputChannels == dst.size[1]);
+            if (dst.dims > 1)
+                CV_Assert(self.outputChannels == dst.size[1]);
 
             EltwiseInvoker p(self);
             p.srcs.resize(nsrcs);
@@ -411,162 +415,104 @@ public:
         void operator()(const Range& r) const CV_OVERRIDE
         {
             const EltwiseOp op = self.op;
-            size_t total = dst->size[0]*planeSize;
+            size_t total = dst->total();
             size_t stripeSize = (total + nstripes - 1)/nstripes;
             size_t stripeStart = r.start*stripeSize;
             size_t stripeEnd = std::min(r.end*stripeSize, total);
+            if (stripeStart >= stripeEnd)
+                return;
             const float* coeffsptr = !coeffs.empty() ? &coeffs[0] : 0;
             float* dstptr0 = dst->ptr<float>();
             int blockSize0 = 1 << 12;
 
+            size_t planeIdx = stripeStart / planeSize;
+            int delta = (int)(stripeStart - planeIdx * planeSize);
+            int sampleIdx = (int)(planeIdx / channels);
+            int c = (int)(planeIdx % channels);
+
             for (size_t ofs = stripeStart; ofs < stripeEnd; )
             {
-                int sampleIdx = (int)(ofs / planeSize);
-                int delta = (int)ofs - sampleIdx * planeSize;
                 int blockSize = std::min(blockSize0, std::min((int)(stripeEnd - ofs), (int)planeSize - delta));
                 if( blockSize <= 0 )
                     break;
+
+                size_t dstIdx = ofs;
+                float* dstptr = dstptr0 + dstIdx;
                 ofs += blockSize;
 
-                for (int c = 0; c < channels; c++)
                 {
-                    size_t dstIdx = delta + (sampleIdx*channels + c)*planeSize;
-                    float* dstptr = dstptr0 + dstIdx;
+                    const float* srcptr0 = srcs[0]->ptr<float>() + dstIdx;
 
-                    // process first two inputs
+                    const int inputIdx = 1;
+                    int src1_channels = srcNumChannels[inputIdx];
+                    if (c >= src1_channels)
                     {
-                        const float* srcptr0 = srcs[0]->ptr<float>() + dstIdx;
-
-                        const int inputIdx = 1;
-                        int src1_channels = srcNumChannels[inputIdx];
-                        if (c >= src1_channels)
+                        // no data from second input
+                        if (!coeffsptr || coeffsptr[0] == 1.0f)
                         {
-                            // no data from second input
-                            if (!coeffsptr || coeffsptr[0] == 1.0f)
+                            for (int j = 0; j < blockSize; j++)
                             {
-                                for (int j = 0; j < blockSize; j++)
-                                {
-                                    dstptr[j] = srcptr0[j];
-                                }
-                            }
-                            else
-                            {
-                                float c0 = coeffsptr[0];
-                                for (int j = 0; j < blockSize; j++)
-                                {
-                                    dstptr[j] = c0*srcptr0[j];
-                                }
+                                dstptr[j] = srcptr0[j];
                             }
                         }
                         else
                         {
-                            size_t srcIdx = delta + (sampleIdx * src1_channels + c) * planeSize;
-                            const float* srcptrI = srcs[inputIdx]->ptr<float>() + srcIdx;
-
-                            if (op == PROD)
+                            float c0 = coeffsptr[0];
+                            for (int j = 0; j < blockSize; j++)
                             {
-                                for (int j = 0; j < blockSize; j++)
-                                {
-                                    dstptr[j] = srcptr0[j] * srcptrI[j];
-                                }
+                                dstptr[j] = c0*srcptr0[j];
                             }
-                            else if (op == DIV)
-                            {
-                                for (int j = 0; j < blockSize; j++)
-                                {
-                                    dstptr[j] = srcptr0[j] / srcptrI[j];
-                                }
-                            }
-                            else if (op == MAX)
-                            {
-                                for (int j = 0; j < blockSize; j++)
-                                {
-                                    dstptr[j] = std::max(srcptr0[j], srcptrI[j]);
-                                }
-                            }
-                            else if (op == MIN)
-                            {
-                                for (int j = 0; j < blockSize; j++)
-                                {
-                                    dstptr[j] = std::min(srcptr0[j], srcptrI[j]);
-                                }
-                            }
-                            else if (op == SUM)
-                            {
-                                if (!coeffsptr || (coeffsptr[0] == 1.0f && coeffsptr[1] == 1.0f))
-                                {
-                                    for (int j = 0; j < blockSize; j++)
-                                    {
-                                        dstptr[j] = srcptr0[j] + srcptrI[j];
-                                    }
-                                }
-                                else
-                                {
-                                    float c0 = coeffsptr[0];
-                                    float c1 = coeffsptr[1];
-                                    for (int j = 0; j < blockSize; j++)
-                                    {
-                                        dstptr[j] = c0*srcptr0[j] + c1*srcptrI[j];
-                                    }
-                                }
-                            }
-                            else
-                                CV_Error(Error::StsInternal, "");
                         }
                     }
-
-                    // aggregate other inputs (3+)
-                    for (size_t inputIdx = 2; inputIdx < nsrcs; inputIdx++)
+                    else
                     {
-                        int srcI_channels = srcNumChannels[inputIdx];
-                        if (c >= srcI_channels)
-                            continue;  // no data from second input
-                        size_t srcIdx = delta + (sampleIdx * srcI_channels + c) * planeSize;
+                        size_t srcIdx = delta + (sampleIdx * src1_channels + c) * planeSize;
                         const float* srcptrI = srcs[inputIdx]->ptr<float>() + srcIdx;
 
                         if (op == PROD)
                         {
                             for (int j = 0; j < blockSize; j++)
                             {
-                                dstptr[j] *= srcptrI[j];
+                                dstptr[j] = srcptr0[j] * srcptrI[j];
                             }
                         }
                         else if (op == DIV)
                         {
                             for (int j = 0; j < blockSize; j++)
                             {
-                                dstptr[j] /= srcptrI[j];
+                                dstptr[j] = srcptr0[j] / srcptrI[j];
                             }
                         }
                         else if (op == MAX)
                         {
                             for (int j = 0; j < blockSize; j++)
                             {
-                                dstptr[j] = std::max(dstptr[j], srcptrI[j]);
+                                dstptr[j] = std::max(srcptr0[j], srcptrI[j]);
                             }
                         }
                         else if (op == MIN)
                         {
                             for (int j = 0; j < blockSize; j++)
                             {
-                                dstptr[j] = std::min(dstptr[j], srcptrI[j]);
+                                dstptr[j] = std::min(srcptr0[j], srcptrI[j]);
                             }
                         }
                         else if (op == SUM)
                         {
-                            if (!coeffsptr || coeffsptr[inputIdx] == 1.0f)
+                            if (!coeffsptr || (coeffsptr[0] == 1.0f && coeffsptr[1] == 1.0f))
                             {
                                 for (int j = 0; j < blockSize; j++)
                                 {
-                                    dstptr[j] += srcptrI[j];
+                                    dstptr[j] = srcptr0[j] + srcptrI[j];
                                 }
                             }
                             else
                             {
-                                float cI = coeffsptr[inputIdx];
+                                float c0 = coeffsptr[0];
+                                float c1 = coeffsptr[1];
                                 for (int j = 0; j < blockSize; j++)
                                 {
-                                    dstptr[j] += cI * srcptrI[j];
+                                    dstptr[j] = c0*srcptr0[j] + c1*srcptrI[j];
                                 }
                             }
                         }
@@ -575,10 +521,79 @@ public:
                     }
                 }
 
+                // aggregate other inputs (3+)
+                for (size_t inputIdx = 2; inputIdx < nsrcs; inputIdx++)
+                {
+                    int srcI_channels = srcNumChannels[inputIdx];
+                    if (c >= srcI_channels)
+                        continue;  // no data from second input
+                    size_t srcIdx = delta + (sampleIdx * srcI_channels + c) * planeSize;
+                    const float* srcptrI = srcs[inputIdx]->ptr<float>() + srcIdx;
+
+                    if (op == PROD)
+                    {
+                        for (int j = 0; j < blockSize; j++)
+                        {
+                            dstptr[j] *= srcptrI[j];
+                        }
+                    }
+                    else if (op == DIV)
+                    {
+                        for (int j = 0; j < blockSize; j++)
+                        {
+                            dstptr[j] /= srcptrI[j];
+                        }
+                    }
+                    else if (op == MAX)
+                    {
+                        for (int j = 0; j < blockSize; j++)
+                        {
+                            dstptr[j] = std::max(dstptr[j], srcptrI[j]);
+                        }
+                    }
+                    else if (op == MIN)
+                    {
+                        for (int j = 0; j < blockSize; j++)
+                        {
+                            dstptr[j] = std::min(dstptr[j], srcptrI[j]);
+                        }
+                    }
+                    else if (op == SUM)
+                    {
+                        if (!coeffsptr || coeffsptr[inputIdx] == 1.0f)
+                        {
+                            for (int j = 0; j < blockSize; j++)
+                            {
+                                dstptr[j] += srcptrI[j];
+                            }
+                        }
+                        else
+                        {
+                            float cI = coeffsptr[inputIdx];
+                            for (int j = 0; j < blockSize; j++)
+                            {
+                                dstptr[j] += cI * srcptrI[j];
+                            }
+                        }
+                    }
+                    else
+                        CV_Error(Error::StsInternal, "");
+                }
+
                 if( activ )
                 {
-                    float* ptr = dstptr0 + delta + sampleIdx*channels*planeSize;
-                    activ->forwardSlice(ptr, ptr, blockSize, planeSize, 0, channels);
+                    activ->forwardSlice(dstptr, dstptr, blockSize, planeSize, c, c + 1);
+                }
+
+                delta += blockSize;
+                if (delta == (int)planeSize)
+                {
+                    delta = 0;
+                    if (++c == channels)
+                    {
+                        c = 0;
+                        sampleIdx++;
+                    }
                 }
             }
         }
@@ -590,7 +605,7 @@ public:
         std::vector<UMat> inputs;
         std::vector<UMat> outputs;
 
-        if ((inputs_.depth() == CV_16S && op != SUM) || (channelsMode != ELTWISE_CHANNNELS_SAME))
+        if ((inputs_.depth() == CV_16F && op != SUM) || (channelsMode != ELTWISE_CHANNNELS_SAME))
             return false;
 
         if (hasVecInput)
@@ -610,7 +625,7 @@ public:
                         size_t localsize[] = { 128 };
                         size_t globalsize[] = { (size_t)channels / 4 * localsize[0] };
                         String opts;
-                        if (inputs_.depth() == CV_16S)
+                        if (inputs_.depth() == CV_16F)
                             opts = " -DDtype=half -DDtype4=half4 -DDtype8=half8";
                         else
                             opts = " -DDtype=float -DDtype4=float4 -DDtype8=float8";
@@ -636,7 +651,7 @@ public:
                     }
                     else
                     {
-                        if (inputs_.depth() == CV_16S)
+                        if (inputs_.depth() == CV_16F)
                             return false;
 
                         float coeff1 = coeffs.empty() ? 1.f : coeffs[0];
@@ -689,7 +704,7 @@ public:
         CV_OCL_RUN(IS_DNN_OPENCL_TARGET(preferableTarget),
                    forward_ocl(inputs_arr, outputs_arr, internals_arr))
 
-        if (inputs_arr.depth() == CV_16S)
+        if (inputs_arr.depth() == CV_16F)
         {
             forward_fallback(inputs_arr, outputs_arr, internals_arr);
             return;
@@ -706,15 +721,15 @@ public:
         {
             for (size_t i = 0; i < inputs.size(); i++)
             {
-                MatShape inpShape = shape(inputs[i].size);
+                MatShape inpShape = inputs[i].shape();
                 bool allOnes = isAllOnes(inpShape, 2, inputs[i].dims);
 
                 if (allOnes)
                 {
                     Mat tmpInput = inputs[i];
-                    MatShape outShape = shape(outputs[0].size);
+                    MatShape outShape = outputs[0].shape();
                     size_t xSize = outShape[2];
-                    for (size_t j = 3; j < outShape.size(); j++)
+                    for (int j = 3; j < outShape.dims; j++)
                         xSize *= outShape[j];
 
                     int dimVec[3] = {outShape[0], outShape[1], (int) xSize};
@@ -790,75 +805,19 @@ public:
     }
 #endif
 
-    virtual Ptr<BackendNode> initHalide(const std::vector<Ptr<BackendWrapper> > &input) CV_OVERRIDE
-    {
-#ifdef HAVE_HALIDE
-        Halide::Var x("x"), y("y"), c("c"), n("n");
-        Halide::Func top = (name.empty() ? Halide::Func() : Halide::Func(name));
-        Halide::Expr topExpr;
-        std::vector<Halide::Buffer<> > inputBuffers = halideBuffers(input);
-        switch (op)
-        {
-            case SUM:
-                if (coeffs.empty())
-                {
-                    topExpr = inputBuffers[0](x, y, c, n) +
-                              inputBuffers[1](x, y, c, n);
-                    for (int i = 2; i < inputBuffers.size(); ++i)
-                        topExpr += inputBuffers[i](x, y, c, n);
-                }
-                else
-                {
-                  topExpr = coeffs[0] * inputBuffers[0](x, y, c, n) +
-                            coeffs[1] * inputBuffers[1](x, y, c, n);
-                  for (int i = 2; i < inputBuffers.size(); ++i)
-                      topExpr += coeffs[i] * inputBuffers[i](x, y, c, n);
-                }
-                break;
-            case PROD:
-                topExpr = inputBuffers[0](x, y, c, n) *
-                          inputBuffers[1](x, y, c, n);
-                for (int i = 2; i < inputBuffers.size(); ++i)
-                    topExpr *= inputBuffers[i](x, y, c, n);
-                break;
-            case DIV:
-                topExpr = inputBuffers[0](x, y, c, n) /
-                          inputBuffers[1](x, y, c, n);
-                for (int i = 2; i < inputBuffers.size(); ++i)
-                    topExpr /= inputBuffers[i](x, y, c, n);
-                break;
-            case MAX:
-                topExpr = max(inputBuffers[0](x, y, c, n),
-                              inputBuffers[1](x, y, c, n));
-                for (int i = 2; i < inputBuffers.size(); ++i)
-                    topExpr = max(topExpr, inputBuffers[i](x, y, c, n));
-                break;
-            case MIN:
-                topExpr = min(inputBuffers[0](x, y, c, n),
-                              inputBuffers[1](x, y, c, n));
-                for (int i = 2; i < inputBuffers.size(); ++i)
-                    topExpr = min(topExpr, inputBuffers[i](x, y, c, n));
-                break;
-            default:
-                return Ptr<BackendNode>();
-        }
-        top(x, y, c, n) = topExpr;
-        return Ptr<BackendNode>(new HalideBackendNode(top));
-#endif  // HAVE_HALIDE
-        return Ptr<BackendNode>();
-    }
-
 #ifdef HAVE_CANN
-    virtual Ptr<BackendNode> initCann(const std::vector<Ptr<BackendWrapper> > &inputsWrapper, const int index, const std::vector<Ptr<BackendNode> >& nodes) CV_OVERRIDE
+    virtual Ptr<BackendNode> initCann(const std::vector<Ptr<BackendWrapper> > &inputs,
+                                      const std::vector<Ptr<BackendWrapper> > &outputs,
+                                      const std::vector<Ptr<BackendNode> >& nodes) CV_OVERRIDE
     {
-        CV_Assert(inputsWrapper.size() == 2);
+        CV_Assert(inputs.size() == 2);
         CV_Assert(nodes.size() == 2);
 
         auto op_x1 = nodes[0].dynamicCast<CannBackendNode>()->getOp();
-        auto x1 = inputsWrapper[0].dynamicCast<CannBackendWrapper>();
+        auto x1 = inputs[0].dynamicCast<CannBackendWrapper>();
         auto x1_desc = x1->getTensorDesc();
         auto op_x2 = nodes[1].dynamicCast<CannBackendNode>()->getOp();
-        auto x2 = inputsWrapper[1].dynamicCast<CannBackendWrapper>();
+        auto x2 = inputs[1].dynamicCast<CannBackendWrapper>();
         auto x2_desc = x2->getTensorDesc();
         auto output_desc = std::make_shared<ge::TensorDesc>(ge::Shape(), ge::FORMAT_NCHW, ge::DT_FLOAT);
 
@@ -866,22 +825,22 @@ public:
         // add, mul, div, max, min
         switch (op)
         {
-#define BUILD_CANN_ELTWISE_OP(op_type, class_name, op_name)      \
-            case op_type: {                                      \
-                auto eltwise_op =                                \
-                  std::make_shared<ge::op::class_name>(op_name); \
-                eltwise_op->set_input_x1_by_name(*op_x1, "y");   \
-                eltwise_op->set_input_x2_by_name(*op_x2, "y");   \
-                eltwise_op->update_input_desc_x1(*x1_desc);      \
-                eltwise_op->update_input_desc_x2(*x2_desc);      \
-                eltwise_op->update_output_desc_y(*output_desc);  \
-                eltwise_operator = eltwise_op;                   \
+#define BUILD_CANN_ELTWISE_OP(op_type, class_name, op_name)                 \
+            case op_type: {                                                 \
+                auto eltwise_op =                                           \
+                  std::make_shared<ge::op::class_name>(op_name);            \
+                eltwise_op->set_input_x1_by_name(*op_x1, x1->name.c_str()); \
+                eltwise_op->set_input_x2_by_name(*op_x2, x2->name.c_str()); \
+                eltwise_op->update_input_desc_x1(*x1_desc);                 \
+                eltwise_op->update_input_desc_x2(*x2_desc);                 \
+                eltwise_op->update_output_desc_y(*output_desc);             \
+                eltwise_operator = eltwise_op;                              \
             } break;
-            BUILD_CANN_ELTWISE_OP(SUM, Add, cv::format("add_%d", index));
-            BUILD_CANN_ELTWISE_OP(PROD, Mul, cv::format("mul_%d", index));
-            BUILD_CANN_ELTWISE_OP(DIV, Xdivy, cv::format("div_%d", index));
-            BUILD_CANN_ELTWISE_OP(MAX, Maximum, cv::format("max_%d", index));
-            BUILD_CANN_ELTWISE_OP(MIN, Minimum, cv::format("min_%d", index));
+            BUILD_CANN_ELTWISE_OP(SUM, Add, name);
+            BUILD_CANN_ELTWISE_OP(PROD, Mul, name);
+            BUILD_CANN_ELTWISE_OP(DIV, Xdivy, name);
+            BUILD_CANN_ELTWISE_OP(MAX, Maximum, name);
+            BUILD_CANN_ELTWISE_OP(MIN, Minimum, name);
 #undef BUILD_CANN_ELTWISE_OP
             default: CV_Error(Error::StsNotImplemented, "Unsupported eltwise operation");
         }
@@ -894,63 +853,34 @@ public:
     virtual Ptr<BackendNode> initNgraph(const std::vector<Ptr<BackendWrapper> >& inputs,
                                         const std::vector<Ptr<BackendNode> >& nodes) CV_OVERRIDE
     {
+        CV_Assert(nodes.size() >= 2);
         auto curr_node = nodes[0].dynamicCast<InfEngineNgraphNode>()->node;
         if (!coeffs.empty()) {
-            auto coeff = std::make_shared<ngraph::op::Constant>(ngraph::element::f32, ngraph::Shape{1}, &coeffs[0]);
-            curr_node = std::make_shared<ngraph::op::v1::Multiply>(curr_node, coeff, ngraph::op::AutoBroadcastType::NUMPY);
+            auto coeff = std::make_shared<ov::op::v0::Constant>(ov::element::f32, ov::Shape{1}, &coeffs[0]);
+            curr_node = std::make_shared<ov::op::v1::Multiply>(curr_node, coeff, ov::op::AutoBroadcastType::NUMPY);
         }
 
+        std::shared_ptr<ov::Node> res;
         for (size_t i = 1; i < nodes.size(); i++)
         {
             auto next_node = nodes[i].dynamicCast<InfEngineNgraphNode>()->node;
             if (!coeffs.empty()) {
-                auto coeff = std::make_shared<ngraph::op::Constant>(ngraph::element::f32, ngraph::Shape{1}, &coeffs[i]);
-                next_node = std::make_shared<ngraph::op::v1::Multiply>(next_node, coeff, ngraph::op::AutoBroadcastType::NUMPY);
+                auto coeff = std::make_shared<ov::op::v0::Constant>(ov::element::f32, ov::Shape{1}, &coeffs[i]);
+                next_node = std::make_shared<ov::op::v1::Multiply>(next_node, coeff, ov::op::AutoBroadcastType::NUMPY);
             }
             switch (op) {
-                case SUM:  curr_node = std::make_shared<ngraph::op::v1::Add>(curr_node, next_node); break;
-                case PROD: curr_node = std::make_shared<ngraph::op::v1::Multiply>(curr_node, next_node); break;
-                case DIV:  curr_node = std::make_shared<ngraph::op::v1::Divide>(curr_node, next_node); break;
-                case MAX:  curr_node = std::make_shared<ngraph::op::v1::Maximum>(curr_node, next_node); break;
-                case MIN:  curr_node = std::make_shared<ngraph::op::v1::Minimum>(curr_node, next_node); break;
+                case SUM:  res = std::make_shared<ov::op::v1::Add>(curr_node, next_node); break;
+                case PROD: res = std::make_shared<ov::op::v1::Multiply>(curr_node, next_node); break;
+                case DIV:  res = std::make_shared<ov::op::v1::Divide>(curr_node, next_node); break;
+                case MAX:  res = std::make_shared<ov::op::v1::Maximum>(curr_node, next_node); break;
+                case MIN:  res = std::make_shared<ov::op::v1::Minimum>(curr_node, next_node); break;
                 default: CV_Error(Error::StsNotImplemented, "Unsupported eltwise operation");
             }
+            curr_node = res;
         }
-        return Ptr<BackendNode>(new InfEngineNgraphNode(curr_node));
+        return Ptr<BackendNode>(new InfEngineNgraphNode(res));
     }
 #endif  // HAVE_DNN_NGRAPH
-
-    virtual bool tryQuantize(const std::vector<std::vector<float> > &scales,
-                             const std::vector<std::vector<int> > &zeropoints, LayerParams& params) CV_OVERRIDE
-    {
-        params.set("input_scales", DictValue::arrayReal(scales[0].data(), scales[0].size()));
-        params.set("input_zeropoints", DictValue::arrayInt(zeropoints[0].data(), zeropoints[0].size()));
-        if (op == SUM)
-        {
-            std::vector<float> newCoeffs;
-            float offset = zeropoints[1][0];
-            float out_sc = scales[1][0];
-            for (int i = 0; i < scales[0].size(); i++)
-            {
-                float coeff = coeffs.empty() ? 1.f : coeffs[i];
-                float newcoeff = (scales[0][i] * coeff) / out_sc;
-                newCoeffs.push_back(newcoeff);
-                offset -= (newcoeff * zeropoints[0][i]);
-            }
-            params.set("coeff", DictValue::arrayReal(newCoeffs.data(), newCoeffs.size()));
-            params.set("offset", offset);
-            return true;
-        }
-        else if (op == PROD)
-        {
-            std::vector<float> newCoeffs = scales[0];
-            newCoeffs[0] /= scales[1][0];
-            params.set("coeff", DictValue::arrayReal(newCoeffs.data(), newCoeffs.size()));
-            params.set("offset", zeropoints[1][0]);
-            return true;
-        }
-        return op == MAX;
-    }
 
     virtual int64 getFLOPS(const std::vector<MatShape> &inputs,
                            const std::vector<MatShape> &outputs) const CV_OVERRIDE

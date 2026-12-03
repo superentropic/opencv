@@ -53,7 +53,7 @@ struct SimilarWith
     T value;
     float theta_eps;
     float rho_eps;
-    SimilarWith<T>(T val, float e, float r_e): value(val), theta_eps(e), rho_eps(r_e) { };
+    SimilarWith(T val, float e, float r_e): value(val), theta_eps(e), rho_eps(r_e) { }
     bool operator()(const T& other);
 };
 
@@ -340,6 +340,116 @@ TEST(HoughLines, regression_21983)
     EXPECT_NEAR(lines[0][1], 1.57179642, 1e-4);
 }
 
+TEST(HoughLines, regression_25038_vertical)
+{
+    cv::Mat img = cv::Mat::zeros(8, 8, CV_8UC1);
+    img.col(3).setTo(255);
+
+    cv::Mat lines;
+    cv::HoughLines(img, lines, 0.5, CV_PI/4., 2);
+    EXPECT_EQ(1, lines.cols);
+    EXPECT_EQ(1, lines.rows);
+    EXPECT_EQ(2, lines.channels());
+    EXPECT_NEAR(3, lines.at<cv::Vec2f>(0)[0], 1e-5);
+    EXPECT_NEAR(0, lines.at<cv::Vec2f>(0)[1], 1e-5);
+
+    cv::HoughLines(img, lines, 0.05, CV_PI/4., 2);
+    EXPECT_EQ(1, lines.cols);
+    EXPECT_EQ(1, lines.rows);
+    EXPECT_EQ(2, lines.channels());
+    EXPECT_NEAR(3, lines.at<cv::Vec2f>(0)[0], 1e-5);
+    EXPECT_NEAR(0, lines.at<cv::Vec2f>(0)[1], 1e-5);
+}
+
+TEST(HoughLines, regression_25038_even)
+{
+    cv::Mat img = cv::Mat::zeros(8, 8, CV_8UC1);
+    img.col(4).setTo(255);
+
+    cv::Mat lines;
+    cv::HoughLines(img, lines, 0.5, CV_PI/4., 2);
+    EXPECT_EQ(1, lines.cols);
+    EXPECT_EQ(1, lines.rows);
+    EXPECT_EQ(2, lines.channels());
+    EXPECT_NEAR(4, lines.at<cv::Vec2f>(0)[0], 1e-5);
+    EXPECT_NEAR(0, lines.at<cv::Vec2f>(0)[1], 1e-5);
+
+    cv::HoughLines(img, lines, 0.05, CV_PI/4., 2);
+    EXPECT_EQ(1, lines.cols);
+    EXPECT_EQ(1, lines.rows);
+    EXPECT_EQ(2, lines.channels());
+    EXPECT_NEAR(4, lines.at<cv::Vec2f>(0)[0], 1e-5);
+    EXPECT_NEAR(0, lines.at<cv::Vec2f>(0)[1], 1e-5);
+}
+
+TEST(HoughLines, regression_25038_horizontal)
+{
+    cv::Mat img = cv::Mat::zeros(8, 8, CV_8UC1);
+    img.row(3).setTo(255);
+
+    cv::Mat lines;
+    cv::HoughLines(img, lines, 0.5, CV_PI/4., 2);
+    EXPECT_EQ(1, lines.cols);
+    EXPECT_EQ(1, lines.rows);
+    EXPECT_EQ(2, lines.channels());
+    EXPECT_NEAR(3, lines.at<cv::Vec2f>(0)[0], 1e-5);
+    EXPECT_NEAR(CV_PI/2., lines.at<cv::Vec2f>(0)[1], 1e-5);
+
+    cv::HoughLines(img, lines, 0.05, CV_PI/4., 2);
+    EXPECT_EQ(1, lines.cols);
+    EXPECT_EQ(1, lines.rows);
+    EXPECT_EQ(2, lines.channels());
+    EXPECT_NEAR(3, lines.at<cv::Vec2f>(0)[0], 1e-5);
+    EXPECT_NEAR(CV_PI/2., lines.at<cv::Vec2f>(0)[1], 1e-5);
+}
+
+TEST(WeightedHoughLines, horizontal)
+{
+    Mat img(25, 25, CV_8UC1, Scalar(0));
+    // draw lines. from top to bottom, stronger to weaker.
+    line(img, Point(0, 6), Point(25, 6), Scalar(240));
+    line(img, Point(0, 12), Point(25, 12), Scalar(255));
+    line(img, Point(0, 18), Point(25, 18), Scalar(220));
+
+    // detect lines
+    std::vector<Vec2f> lines;
+    int threshold{220*25-1};
+    bool use_edgeval{true};
+    HoughLines(img, lines, 1, CV_PI/180, threshold, 0, 0, 0.0, CV_PI, use_edgeval);
+
+    // check results
+    ASSERT_EQ(3U, lines.size());
+    // detected lines is assumed sorted from stronger to weaker.
+    EXPECT_EQ(12, lines[0][0]);
+    EXPECT_EQ(6, lines[1][0]);
+    EXPECT_EQ(18, lines[2][0]);
+    EXPECT_NEAR(CV_PI/2, lines[0][1], CV_PI/180 + 1e-6);
+    EXPECT_NEAR(CV_PI/2, lines[1][1], CV_PI/180 + 1e-6);
+    EXPECT_NEAR(CV_PI/2, lines[2][1], CV_PI/180 + 1e-6);
+}
+
+TEST(WeightedHoughLines, diagonal)
+{
+    Mat img(25, 25, CV_8UC1, Scalar(0));
+    // draw lines.
+    line(img, Point(0, 0), Point(25, 25), Scalar(128));
+    line(img, Point(0, 25), Point(25, 0), Scalar(255));
+
+    // detect lines
+    std::vector<Vec2f> lines;
+    int threshold{128*25-1};
+    bool use_edgeval{true};
+    HoughLines(img, lines, 1, CV_PI/180, threshold, 0, 0, 0.0, CV_PI, use_edgeval);
+
+    // check results
+    ASSERT_EQ(2U, lines.size());
+    // detected lines is assumed sorted from stronger to weaker.
+    EXPECT_EQ(18, lines[0][0]); // 25*sqrt(2)/2 = 17.67 ~ 18
+    EXPECT_EQ(0, lines[1][0]);
+    EXPECT_NEAR(CV_PI/4, lines[0][1], CV_PI/180 + 1e-6);
+    EXPECT_NEAR(CV_PI*3/4, lines[1][1], CV_PI/180 + 1e-6);
+}
+
 INSTANTIATE_TEST_CASE_P( ImgProc, StandartHoughLinesTest, testing::Combine(testing::Values( "shared/pic5.png", "../stitching/a1.png" ),
                                                                            testing::Values( 1, 10 ),
                                                                            testing::Values( 0.05, 0.1 ),
@@ -359,5 +469,58 @@ INSTANTIATE_TEST_CASE_P( Imgproc, HoughLinesPointSetTest, testing::Combine(testi
                                                                            testing::Values( 0.0f, (CV_PI / 18.0f) ),
                                                                            testing::Values( (CV_PI / 2.0f), (CV_PI * 5.0f / 12.0f) )
                                                                            ));
+
+TEST(Imgproc_HoughLines, invalid_parameters)
+{
+    Mat img(10, 10, CV_8U, Scalar(0));
+    std::vector<Vec2f> lines;
+    EXPECT_THROW(cv::HoughLines(img, lines, 0, CV_PI/180, 1), cv::Exception);
+    EXPECT_THROW(cv::HoughLines(img, lines, -1, CV_PI/180, 1), cv::Exception);
+    EXPECT_THROW(cv::HoughLines(img, lines, DBL_MAX, CV_PI/180, 1), cv::Exception);
+    EXPECT_THROW(cv::HoughLines(img, lines, 1, 0, 1), cv::Exception);
+    EXPECT_THROW(cv::HoughLines(img, lines, 1, -CV_PI/180, 1), cv::Exception);
+    EXPECT_THROW(cv::HoughLines(img, lines, 1, DBL_MAX, 1), cv::Exception);
+    EXPECT_THROW(cv::HoughLines(img, lines, 1, CV_PI/180, -1), cv::Exception);
+
+    std::vector<Vec4i> linesP;
+    EXPECT_THROW(cv::HoughLinesP(img, linesP, 0, CV_PI/180, 1), cv::Exception);
+    EXPECT_THROW(cv::HoughLinesP(img, linesP, -1, CV_PI/180, 1), cv::Exception);
+    EXPECT_THROW(cv::HoughLinesP(img, linesP, DBL_MAX, CV_PI/180, 1), cv::Exception);
+    EXPECT_THROW(cv::HoughLinesP(img, linesP, 1, 0, 1), cv::Exception);
+    EXPECT_THROW(cv::HoughLinesP(img, linesP, 1, -CV_PI/180, 1), cv::Exception);
+    EXPECT_THROW(cv::HoughLinesP(img, linesP, 1, DBL_MAX, 1), cv::Exception);
+    EXPECT_THROW(cv::HoughLinesP(img, linesP, 1, CV_PI/180, -1), cv::Exception);
+}
+
+TEST(Imgproc_HoughLines, threshold_zero_single_vote)
+{
+    // Single non-zero pixel at (x=4, y=3) tested at angles {0, pi/2}:
+    // accum(theta=0, rho=4) == 1 and accum(theta=pi/2, rho=3) == 1.
+    cv::Mat1b img = cv::Mat1b::zeros(8, 8);
+    img(3, 4) = 255;
+
+    // With threshold = 1, strict `accum > threshold` (1 > 1) rejects 1-vote bins:
+    std::vector<cv::Vec2f> lines_gt1;
+    cv::HoughLines(img, lines_gt1, 1.0, CV_PI / 2, /*threshold=*/1);
+    EXPECT_TRUE(lines_gt1.empty());
+
+    // HoughLinesPointSet allows threshold = 0 (`accum > 0` => >= 1 vote) and finds both lines:
+    std::vector<cv::Point2f> pts = {{4.f, 3.f}};
+    std::vector<cv::Vec3d> lines_pts;
+    cv::HoughLinesPointSet(pts, lines_pts, /*lines_max=*/10, /*threshold=*/0,
+                           -16, 16, 1.0, 0.0, CV_PI, CV_PI / 2);
+    EXPECT_EQ(lines_pts.size(), 2u);
+
+    // HoughLines with threshold = 0 should likewise find both 1-vote lines
+    // (instead of throwing StsOutOfRange or dividing by zero in IPP):
+    std::vector<cv::Vec2f> lines_gt0;
+    cv::HoughLines(img, lines_gt0, 1.0, CV_PI / 2, /*threshold=*/0);
+    EXPECT_EQ(lines_gt0.size(), 2u);
+
+    // HoughLinesP with threshold = 0 should also accept non-negative threshold:
+    std::vector<cv::Vec4i> linesP_gt0;
+    cv::HoughLinesP(img, linesP_gt0, 1.0, CV_PI / 2, /*threshold=*/0);
+    EXPECT_EQ(linesP_gt0.size(), 1u);
+}
 
 }} // namespace

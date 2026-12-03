@@ -2,6 +2,7 @@
 #include <opencv2/core.hpp>
 #include <opencv2/highgui.hpp>
 #include <opencv2/imgproc.hpp>
+#include <opencv2/features.hpp>
 #include <opencv2/videoio.hpp>
 #include <opencv2/video.hpp>
 
@@ -46,7 +47,7 @@ int main(int argc, char **argv)
         int r = rng.uniform(0, 256);
         int g = rng.uniform(0, 256);
         int b = rng.uniform(0, 256);
-        colors.push_back(Scalar(r,g,b));
+        colors.emplace_back(r,g,b);
     }
 
     Mat old_frame, old_gray;

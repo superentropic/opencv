@@ -27,6 +27,10 @@ namespace cv { namespace dnn { namespace cuda4dnn {
         PRODUCT,
         DIV,
         MIN,
+        SUB,
+        MOD,
+        FMOD,
+        POW,
     };
 
     class EltwiseOpBase : public CUDABackendNode {
@@ -47,34 +51,27 @@ namespace cv { namespace dnn { namespace cuda4dnn {
     template <class T>
     class EltwiseOp final : public EltwiseOpBase {
     public:
-        using wrapper_type = GetCUDABackendWrapperType<T>;
-
         EltwiseOp(csl::Stream stream_, EltwiseOpType op_, std::vector<float> coeffs_)
             : EltwiseOpBase(std::move(stream_), op_, std::move(coeffs_))
         {
         }
 
         void forward(
-            const std::vector<cv::Ptr<BackendWrapper>>& inputs,
-            const std::vector<cv::Ptr<BackendWrapper>>& outputs,
+            const std::vector<UMat>& inputs,
+            const std::vector<UMat>& outputs,
             csl::Workspace& workspace) override
         {
-            CV_Assert(inputs.size() >= 2);
             CV_Assert(outputs.size() == 1);
 
             CV_Assert(coeffs.size() == 0 || op == EltwiseOpType::SUM);
             CV_Assert(coeffs.size() == 0 || inputs.size() == coeffs.size());
 
-            auto output_wrapper = outputs[0].dynamicCast<wrapper_type>();
-            auto output = output_wrapper->getSpan();
+            auto output = csl::spanOf<T>(outputs[0]);
 
             if (inputs.size() == 2)
             {
-                auto input_wrapper_x = inputs[0].dynamicCast<wrapper_type>();
-                auto input_x = input_wrapper_x->getView();
-
-                auto input_wrapper_y = inputs[1].dynamicCast<wrapper_type>();
-                auto input_y = input_wrapper_y->getView();
+                auto input_x = csl::viewOf<T>(inputs[0]);
+                auto input_y = csl::viewOf<T>(inputs[1]);
 
                 switch (op)
                 {
@@ -88,20 +85,23 @@ namespace cv { namespace dnn { namespace cuda4dnn {
                     else
                         kernels::eltwise_sum_coeff_2<T>(stream, output, coeffs[0], input_x, coeffs[1], input_y);
                     break;
+                case EltwiseOpType::SUB: kernels::eltwise_sub_2<T>(stream, output, input_x, input_y); break;
+                case EltwiseOpType::MOD: kernels::eltwise_mod_2<T>(stream, output, input_x, input_y); break;
+                case EltwiseOpType::FMOD: kernels::eltwise_fmod_2<T>(stream, output, input_x, input_y); break;
+                case EltwiseOpType::POW: kernels::eltwise_pow_2<T>(stream, output, input_x, input_y); break;
                 }
-            }
-            else
-            {
-                auto input_wrapper_0 = inputs[0].dynamicCast<wrapper_type>();
-                auto input_0 = input_wrapper_0->getView();
+            } else if (inputs.size() == 1) {
+                auto input_0 = csl::viewOf<T>(inputs[0]);
+                csl::tensor_ops::copy(stream, output, input_0);
+            } else {
+                auto input_0 = csl::viewOf<T>(inputs[0]);
 
                 /* we first make a copy and then apply EltwiseOp cumulatively */
                 csl::tensor_ops::copy(stream, output, input_0);
 
                 for (int i = 1; i < inputs.size(); i++)
                 {
-                    auto input_wrapper = inputs[i].dynamicCast<wrapper_type>();
-                    auto input = input_wrapper->getView();
+                    auto input = csl::viewOf<T>(inputs[i]);
 
                     switch (op)
                     {
@@ -119,6 +119,10 @@ namespace cv { namespace dnn { namespace cuda4dnn {
                             kernels::eltwise_sum_coeff_2<T>(stream, output, coeff_x, output, coeffs[i], input);
                         }
                         break;
+                    case EltwiseOpType::SUB: kernels::eltwise_sub_2<T>(stream, output, output, input); break;
+                    case EltwiseOpType::MOD: kernels::eltwise_mod_2<T>(stream, output, output, input); break;
+                    case EltwiseOpType::FMOD: kernels::eltwise_fmod_2<T>(stream, output, output, input); break;
+                    case EltwiseOpType::POW: kernels::eltwise_pow_2<T>(stream, output, output, input); break;
                     }
                 }
             }

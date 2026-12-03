@@ -6,8 +6,6 @@
 #include "cv2_numpy.hpp"
 #include "cv2_util.hpp"
 
-NumpyAllocator g_numpyAllocator;
-
 using namespace cv;
 
 UMatData* NumpyAllocator::allocate(PyObject* o, int dims, const int* sizes, int type, size_t* step) const
@@ -17,8 +15,9 @@ UMatData* NumpyAllocator::allocate(PyObject* o, int dims, const int* sizes, int 
     npy_intp* _strides = PyArray_STRIDES((PyArrayObject*) o);
     for( int i = 0; i < dims - 1; i++ )
         step[i] = (size_t)_strides[i];
-    step[dims-1] = CV_ELEM_SIZE(type);
-    u->size = sizes[0]*step[0];
+    if( dims > 0 )
+        step[dims-1] = CV_ELEM_SIZE(type);
+    u->size = dims > 0 ? sizes[0]*step[0] : CV_ELEM_SIZE(type);
     u->userdata = o;
     return u;
 }
@@ -35,17 +34,35 @@ UMatData* NumpyAllocator::allocate(int dims0, const int* sizes, int type, void* 
 
     int depth = CV_MAT_DEPTH(type);
     int cn = CV_MAT_CN(type);
-    const int f = (int)(sizeof(size_t)/8);
-    int typenum = depth == CV_8U ? NPY_UBYTE : depth == CV_8S ? NPY_BYTE :
-    depth == CV_16U ? NPY_USHORT : depth == CV_16S ? NPY_SHORT :
-    depth == CV_32S ? NPY_INT : depth == CV_32F ? NPY_FLOAT :
-    depth == CV_64F ? NPY_DOUBLE : f*NPY_ULONGLONG + (f^1)*NPY_UINT;
     int i, dims = dims0;
     cv::AutoBuffer<npy_intp> _sizes(dims + 1);
     for( i = 0; i < dims; i++ )
         _sizes[i] = sizes[i];
     if( cn > 1 )
         _sizes[dims++] = cn;
+
+    // bfloat16 / float8 need their exact NumPy descriptor: cvDepthToNumpyType()'s float32
+    // fallback would pair a narrow element step with wide NumPy strides and corrupt the buffer.
+    PyArray_Descr* exotic = nonConventionalDescrForCvDepth(depth);
+    if( exotic )
+    {
+        Py_INCREF(exotic);  // PyArray_NewFromDescr steals the reference
+        PyObject* eo = PyArray_NewFromDescr(&PyArray_Type, exotic, dims, _sizes.data(),
+                                            nullptr, nullptr, 0, nullptr);
+        if(!eo)
+            CV_Error_(Error::StsError, ("The numpy array of depth=%d, ndims=%d can not be created", depth, dims));
+        return allocate(eo, dims0, sizes, type, step);
+    }
+    // Mat::create() falls back to the default allocator on this error;
+    // pyopencv_from() then widens the result to float32.
+    if( isNonConventionalDepth(depth) )
+        CV_Error(Error::StsNotImplemented, useExactNumpyDtypes()
+                 ? "bfloat16 / float8 arrays cannot be allocated through the NumPy allocator: "
+                   "import ml_dtypes first"
+                 : "bfloat16 / float8 arrays cannot be allocated through the NumPy allocator: "
+                   "call cv.setUseExactNumpyDtypes(True) first");
+
+    int typenum = cvDepthToNumpyType(depth);
     PyObject* o = PyArray_SimpleNew(dims, _sizes.data(), typenum);
     if(!o)
         CV_Error_(Error::StsError, ("The numpy array of typenum=%d, ndims=%d can not be created", typenum, dims));
